@@ -1112,6 +1112,63 @@ app.post('/api/notificaciones', async (req, res) => {
     }
 
     const db = getDB();
+    const hoyStr = fechaHoyMexico();
+    const tituloStr = String(titulo);
+    const mensajeStr = mensaje ? String(mensaje) : '';
+
+    // 1. Evitar duplicado entre alerta del servidor y alerta enviada por la app móvil
+    const matchHora = tituloStr.match(/tomar\s+(.+?)!/i);
+    if (matchHora) {
+      const nombreMed = matchHora[1].trim();
+      const med = await db.collection('medicamentos').findOne({
+        nombre: { $regex: new RegExp(`^${nombreMed}$`, 'i') }
+      });
+      if (med && Array.isArray(med.horas) && med.horas.length > 0) {
+        const medId = String(med._id || med.id || '');
+        const keyEstandar = `med_${medId}_${hoyStr}_${med.horas[0]}`;
+        const yaExisteEstandar = await db.collection('notificaciones').findOne({
+          $or: [
+            { recordatorio_key: keyEstandar },
+            { titulo: { $regex: new RegExp(`tomar\\s+${nombreMed}!`, 'i') }, fecha: { $gte: `${hoyStr}T00:00:00` } }
+          ]
+        });
+        if (yaExisteEstandar) {
+          const idEx = String(yaExisteEstandar.id || yaExisteEstandar._id || '');
+          return res.json({ ...yaExisteEstandar, id: idEx, _id: idEx });
+        }
+      }
+    }
+
+    // 2. Si la app móvil avisa "Medicamento Tomado", sincronizar automáticamente tomas_medicamentos para la Web
+    if (/medicamento tomado/i.test(tituloStr)) {
+      const matchTomado = mensajeStr.match(/marc[oó]\s+(.+?)\s*\(/i);
+      if (matchTomado) {
+        const nombreMed = matchTomado[1].trim();
+        const med = await db.collection('medicamentos').findOne({
+          nombre: { $regex: new RegExp(`^${nombreMed}$`, 'i') }
+        });
+        if (med) {
+          const medId = String(med._id || med.id || '');
+          const horaObj = Array.isArray(med.horas) && med.horas.length > 0 ? med.horas[0] : '08:00';
+          await db.collection('tomas_medicamentos').updateOne(
+            { medicamento_id: medId, fecha: hoyStr, hora: horaObj },
+            {
+              $set: {
+                medicamento_id: medId,
+                nombre_medicamento: med.nombre,
+                fecha: hoyStr,
+                hora: horaObj,
+                tomado: true,
+                origen: 'App Móvil',
+                updated_at: new Date().toISOString()
+              }
+            },
+            { upsert: true }
+          );
+        }
+      }
+    }
+
     if (recordatorio_key) {
       const existente = await db.collection('notificaciones').findOne({ recordatorio_key });
       if (existente) {
@@ -1124,8 +1181,8 @@ app.post('/api/notificaciones', async (req, res) => {
       id: crypto.randomBytes(8).toString('hex'),
       recordatorio_key: recordatorio_key || '',
       modulo: modulo || 'general',
-      titulo: String(titulo),
-      mensaje: mensaje ? String(mensaje) : '',
+      titulo: tituloStr,
+      mensaje: mensajeStr,
       ubicacion: ubicacion ? String(ubicacion) : '',
       tipo: tipo || 'recordatorio',
       leida: false,
