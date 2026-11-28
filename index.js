@@ -988,6 +988,15 @@ async function sincronizarTodasLasNotificaciones(db) {
         const horaStr = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
         const dif = minutosAhora - (h * 60 + m);
 
+        // Si esta dosis ya fue marcada como tomada hoy (en web o móvil), omitir alerta
+        const yaTomado = await db.collection('tomas_medicamentos').findOne({
+          medicamento_id: medId,
+          fecha: hoyStr,
+          hora: horaStr,
+          tomado: true
+        });
+        if (yaTomado) continue;
+
         if (dif >= 0 && dif <= 5) {
           const keyUnica = `med_${medId}_${hoyStr}_${horaStr}`;
           const yaExiste = await db.collection('notificaciones').findOne({ recordatorio_key: keyUnica });
@@ -1300,20 +1309,39 @@ app.delete('/api/contactos/:id', async (req, res) => {
   return res.json({ mensaje: 'Contacto eliminado con éxito' });
 });
 
+
 // ==========================================
-// 9. MEDICAMENTOS (CRUD)
+// 9. MEDICAMENTOS (CRUD + SINCRONIZACIÓN DE TOMAS WEB/MÓVIL)
 // ==========================================
+
+function fechaHoyMexico() {
+  const ahora = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+  return `${ahora.getFullYear()}-${String(ahora.getMonth() + 1).padStart(2, '0')}-${String(ahora.getDate()).padStart(2, '0')}`;
+}
 
 app.get('/api/medicamentos', async (req, res) => {
   try {
-    const email = req.headers['x-user-email'] || req.query.user_email;
     const db = getDB();
-    const filtro = email ? { user_email: String(email).trim().toLowerCase() } : {};
+    const hoyStr = fechaHoyMexico();
 
-    const docs = await db.collection('medicamentos').find(filtro).toArray();
+    const [docs, tomasHoy] = await Promise.all([
+      db.collection('medicamentos').find({}).toArray(),
+      db.collection('tomas_medicamentos').find({ fecha: hoyStr, tomado: true }).toArray()
+    ]);
+
+    const mapaTomas = new Set(tomasHoy.map((t) => `${t.medicamento_id}_${t.hora}`));
+
     const medicamentos = docs.map((item) => {
       const id = String(item._id || item.id || '');
-      return { ...item, id, _id: id };
+      const horas = Array.isArray(item.horas) ? item.horas : [];
+      const horasTomadas = horas.filter((h) => mapaTomas.has(`${id}_${h}`));
+      return {
+        ...item,
+        id,
+        _id: id,
+        horas_tomadas_hoy: horasTomadas,
+        tomado_hoy: horas.length > 0 && horasTomadas.length >= horas.length
+      };
     });
 
     return res.status(200).json({ status: 'success', data: medicamentos });
@@ -1331,6 +1359,7 @@ app.post('/api/medicamentos', async (req, res) => {
 
     const email = req.headers['x-user-email'] || req.body.user_email || null;
     const now = ahoraDateTime();
+    const horasLimpias = formatearHoras(horas);
 
     const data = {
       user_email: email ? String(email).trim().toLowerCase() : null,
@@ -1342,7 +1371,7 @@ app.post('/api/medicamentos', async (req, res) => {
       dias: Array.isArray(dias)
         ? dias
         : ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'],
-      horas: formatearHoras(horas),
+      horas: horasLimpias,
       fecha_inicio: fecha_inicio || null,
       fecha_fin: fecha_fin || null,
       created_at: now,
@@ -1353,10 +1382,13 @@ app.post('/api/medicamentos', async (req, res) => {
     const result = await db.collection('medicamentos').insertOne(data);
     const stringId = String(result.insertedId);
 
+    // Disparar evaluación inmediata por si el horario coincide con el minuto actual
+    await sincronizarTodasLasNotificaciones(db);
+
     return res.status(201).json({
       status: 'success',
       message: 'Medicamento guardado correctamente',
-      data: { ...data, id: stringId, _id: stringId }
+      data: { ...data, id: stringId, _id: stringId, horas_tomadas_hoy: [], tomado_hoy: false }
     });
   } catch (error) {
     return res.status(500).json({
@@ -1366,10 +1398,83 @@ app.post('/api/medicamentos', async (req, res) => {
   }
 });
 
+// MARCAR / DESMARCAR TOMA DEL DÍA (SINCRONIZADO ENTRE WEB Y MÓVIL)
+app.post('/api/medicamentos/:id/tomar', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { hora, tomado = true, origen = 'sistema' } = req.body || {};
+    const db = getDB();
+
+    const med = await db.collection('medicamentos').findOne(filtroIdMongo(id));
+    if (!med) {
+      return res.status(404).json({ status: 'error', message: 'Medicamento no encontrado' });
+    }
+
+    const medId = String(med._id || med.id || id);
+    const hoyStr = fechaHoyMexico();
+    const horaObjetivo = hora ? formatearHoras([hora])[0] : (med.horas?.[0] || '08:00');
+    const estadoTomado = Boolean(tomado);
+
+    await db.collection('tomas_medicamentos').updateOne(
+      { medicamento_id: medId, fecha: hoyStr, hora: horaObjetivo },
+      {
+        $set: {
+          medicamento_id: medId,
+          nombre_medicamento: med.nombre,
+          fecha: hoyStr,
+          hora: horaObjetivo,
+          tomado: estadoTomado,
+          origen: String(origen),
+          updated_at: new Date().toISOString()
+        }
+      },
+      { upsert: true }
+    );
+
+    if (estadoTomado) {
+      const keyToma = `toma_${medId}_${hoyStr}_${horaObjetivo}`;
+      const yaNotificada = await db.collection('notificaciones').findOne({ recordatorio_key: keyToma });
+      if (!yaNotificada) {
+        await db.collection('notificaciones').insertOne({
+          id: crypto.randomBytes(8).toString('hex'),
+          recordatorio_key: keyToma,
+          modulo: 'medicamentos',
+          titulo: `✅ Medicamento tomado: ${med.nombre}`,
+          mensaje: `Se registró la toma de ${med.dosis} ${med.unidad || ''} (${horaObjetivo} hrs) desde ${origen}.`,
+          tipo: 'recordatorio',
+          leida: false,
+          eliminada: false,
+          fecha: new Date().toISOString()
+        });
+      }
+    }
+
+    return res.json({
+      status: 'success',
+      medicamento_id: medId,
+      fecha: hoyStr,
+      hora: horaObjetivo,
+      tomado: estadoTomado
+    });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+app.get('/api/medicamentos/tomas-hoy', async (req, res) => {
+  try {
+    const db = getDB();
+    const hoyStr = fechaHoyMexico();
+    const tomas = await db.collection('tomas_medicamentos').find({ fecha: hoyStr, tomado: true }).toArray();
+    return res.json({ status: 'success', fecha: hoyStr, data: tomas });
+  } catch (error) {
+    return res.json({ status: 'error', data: [] });
+  }
+});
+
 app.put('/api/medicamentos/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const email = req.headers['x-user-email'] || req.body.user_email;
     const { nombre, dosis, unidad, instrucciones, frecuencia, dias, horas, fecha_inicio, fecha_fin } = req.body || {};
 
     const updates = { updated_at: ahoraDateTime() };
@@ -1383,11 +1488,9 @@ app.put('/api/medicamentos/:id', async (req, res) => {
     if (fecha_inicio !== undefined) updates.fecha_inicio = fecha_inicio;
     if (fecha_fin !== undefined) updates.fecha_fin = fecha_fin;
 
-    const filtro = filtroIdMongo(id);
-    if (email) filtro.user_email = String(email).trim().toLowerCase();
-
     const db = getDB();
-    await db.collection('medicamentos').updateOne(filtro, { $set: updates });
+    await db.collection('medicamentos').updateOne(filtroIdMongo(id), { $set: updates });
+    await sincronizarTodasLasNotificaciones(db);
 
     const item = await db.collection('medicamentos').findOne(filtroIdMongo(id));
     let respuestaItem;
@@ -1414,13 +1517,8 @@ app.put('/api/medicamentos/:id', async (req, res) => {
 app.delete('/api/medicamentos/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const email = req.headers['x-user-email'] || req.query.user_email;
-
-    const filtro = filtroIdMongo(id);
-    if (email) filtro.user_email = String(email).trim().toLowerCase();
-
     const db = getDB();
-    const result = await db.collection('medicamentos').deleteOne(filtro);
+    const result = await db.collection('medicamentos').deleteOne(filtroIdMongo(id));
 
     return res.status(200).json({
       status: 'success',
