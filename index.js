@@ -1276,44 +1276,114 @@ app.get('/api/contactos', async (req, res) => {
   return res.json(Array.isArray(contactos) ? contactos : []);
 });
 
-app.post('/api/contactos', async (req, res) => {
-  const { nombre, relacion, telefono } = req.body || {};
-  if (!nombre || !relacion || !telefono) {
-    return res.status(422).json({ mensaje: 'nombre, relacion y telefono son obligatorios.' });
-  }
-
-  const email = resolverEmail(req);
-  const nuevoContacto = {
-    id: crypto.randomBytes(8).toString('hex'),
-    nombre: String(nombre),
-    relacion: String(relacion),
-    telefono: String(telefono)
-  };
-
+app.post('/api/notificaciones', async (req, res) => {
   try {
-    const db = getDB();
-    const userDb = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
-
-    if (!userDb) {
-      await db.collection('usuarios').insertOne({
-        email,
-        nombre: 'Usuario Admin',
-        contactos_emergencia: [nuevoContacto]
-      });
-    } else {
-      const contactosActuales = Array.isArray(userDb.contactos_emergencia) ? userDb.contactos_emergencia : [];
-      contactosActuales.push(nuevoContacto);
-      await db.collection('usuarios').updateOne(
-        { $or: [{ email }, { correo: email }] },
-        { $set: { contactos_emergencia: contactosActuales } }
-      );
+    const { titulo, mensaje, tipo, modulo, recordatorio_key, ubicacion } = req.body || {};
+    if (!titulo) {
+      return res.status(422).json({ mensaje: 'El título es obligatorio.' });
     }
-  } catch (_) {}
 
-  return res.json({
-    mensaje: 'Contacto de emergencia guardado con éxito',
-    contacto: nuevoContacto
-  });
+    const db = getDB();
+    const hoyStr = fechaHoyMexico();
+    const tituloStr = String(titulo).trim();
+    const mensajeStr = mensaje ? String(mensaje).trim() : '';
+
+    // 1. Evitar duplicados de alerta de hora de medicamento (Servidor vs Móvil)
+    const matchHora = tituloStr.match(/(?:tomar|medicamento:?)\s+(.+?)(?:!|$)/i);
+    if (matchHora && !/tomado/i.test(tituloStr)) {
+      const nombreMed = matchHora[1].trim();
+      const yaExisteHora = await db.collection('notificaciones').findOne({
+        modulo: 'medicamentos',
+        titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') },
+        fecha: { $gte: `${hoyStr}T00:00:00` }
+      });
+      if (yaExisteHora) {
+        const idEx = String(yaExisteHora.id || yaExisteHora._id || '');
+        return res.json({ ...yaExisteHora, id: idEx, _id: idEx });
+      }
+    }
+
+    // 2. Evitar duplicados de confirmación "Medicamento Tomado" y sincronizar tomas_medicamentos
+    if (/medicamento tomado/i.test(tituloStr)) {
+      const matchNombre =
+        mensajeStr.match(/marc[oó]\s+(.+?)\s*\(/i) ||
+        tituloStr.match(/tomado:\s*(.+)$/i);
+
+      if (matchNombre) {
+        const nombreMed = matchNombre[1].trim();
+        const med = await db.collection('medicamentos').findOne({
+          nombre: { $regex: new RegExp(`^${nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
+        });
+
+        if (med) {
+          const medId = String(med._id || med.id || '');
+          const horaObj = Array.isArray(med.horas) && med.horas.length > 0 ? med.horas[0] : '08:00';
+          const keyToma = `toma_${medId}_${hoyStr}_${horaObj}`;
+
+          await db.collection('tomas_medicamentos').updateOne(
+            { medicamento_id: medId, fecha: hoyStr, hora: horaObj },
+            {
+              $set: {
+                medicamento_id: medId,
+                nombre_medicamento: med.nombre,
+                fecha: hoyStr,
+                hora: horaObj,
+                tomado: true,
+                origen: 'App Móvil',
+                updated_at: new Date().toISOString()
+              }
+            },
+            { upsert: true }
+          );
+
+          const yaExisteTomaNotif = await db.collection('notificaciones').findOne({
+            $or: [
+              { recordatorio_key: keyToma },
+              {
+                titulo: { $regex: /medicamento tomado/i },
+                $or: [
+                  { titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } },
+                  { mensaje: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } }
+                ],
+                fecha: { $gte: `${hoyStr}T00:00:00` }
+              }
+            ]
+          });
+
+          if (yaExisteTomaNotif) {
+            const idEx = String(yaExisteTomaNotif.id || yaExisteTomaNotif._id || '');
+            return res.json({ ...yaExisteTomaNotif, id: idEx, _id: idEx });
+          }
+        }
+      }
+    }
+
+    if (recordatorio_key) {
+      const existente = await db.collection('notificaciones').findOne({ recordatorio_key });
+      if (existente) {
+        const idExistente = String(existente.id || existente._id || '');
+        return res.json({ ...existente, id: idExistente, _id: idExistente });
+      }
+    }
+
+    const nueva = {
+      id: crypto.randomBytes(8).toString('hex'),
+      recordatorio_key: recordatorio_key || '',
+      modulo: modulo || 'general',
+      titulo: tituloStr,
+      mensaje: mensajeStr,
+      ubicacion: ubicacion ? String(ubicacion) : '',
+      tipo: tipo || 'recordatorio',
+      leida: false,
+      eliminada: false,
+      fecha: new Date().toISOString()
+    };
+
+    await db.collection('notificaciones').insertOne({ ...nueva });
+    return res.status(201).json(nueva);
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al guardar notificación', error: error.message });
+  }
 });
 
 app.put('/api/contactos/:id', async (req, res) => {
