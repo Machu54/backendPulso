@@ -572,6 +572,32 @@ app.put('/api/pacientes/:id', async (req, res) => {
   }
 });
 
+app.put('/api/pacientes/contacto-principal', async (req, res) => {
+  try {
+    const { nombre, parentesco, telefono } = req.body || {};
+    if (!telefono) {
+      return res.status(422).json({ mensaje: 'El teléfono del contacto principal es obligatorio.' });
+    }
+
+    const db = getDB();
+    const paciente = await db.collection('pacientes').findOne({}, { sort: { updated_at: -1, created_at: -1 } });
+    if (!paciente) {
+      return res.status(404).json({ mensaje: 'No se encontró perfil de paciente.' });
+    }
+
+    const updates = {
+      contacto_emergencia_nombre: String(nombre || 'Contacto Emergencia').trim(),
+      contacto_emergencia_parentesco: String(parentesco || 'Familiar').trim(),
+      contacto_emergencia_telefono: String(telefono).trim(),
+      updated_at: new Date().toISOString()
+    };
+
+    await db.collection('pacientes').updateOne({ _id: paciente._id }, { $set: updates });
+    return res.json({ mensaje: 'Contacto principal actualizado correctamente', contacto: updates });
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al actualizar contacto principal', error: error.message });
+  }
+});
 // ==========================================
 // 3. RESPALDOS LÓGICOS JSON
 // ==========================================
