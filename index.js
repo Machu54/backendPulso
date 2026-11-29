@@ -14,8 +14,28 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // ==========================================
-// HELPERS GENERALES Y CIFRADO COMPATIBLE LARAVEL
+// HELPERS GENERALES, TIEMPO MÉXICO Y CIFRADO
 // ==========================================
+
+function obtenerTiempoMexico() {
+  const ahora = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+  const diasSemana = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+  const diaHoy = diasSemana[ahora.getDay()];
+  const hoyStr = `${ahora.getFullYear()}-${String(ahora.getMonth() + 1).padStart(2, '0')}-${String(ahora.getDate()).padStart(2, '0')}`;
+  const minutosAhora = ahora.getHours() * 60 + ahora.getMinutes();
+  return { ahora, diaHoy, hoyStr, minutosAhora };
+}
+
+function fechaHoyMexico() {
+  return obtenerTiempoMexico().hoyStr;
+}
+
+function normalizarDias(diasRaw) {
+  if (!Array.isArray(diasRaw)) return [];
+  return diasRaw
+    .map((d) => String(d).trim().toLowerCase())
+    .filter(Boolean);
+}
 
 async function cifrarPasswordLaravel(passwordPlana) {
   const hash = await bcrypt.hash(String(passwordPlana), 10);
@@ -784,77 +804,14 @@ app.delete('/api/mediciones/:id', async (req, res) => {
 });
 
 // ==========================================
-// 6. EVENTOS Y CITAS
+// 6. EVENTOS Y CITAS (AVISO ÚNICAMENTE 24 HRS ANTES)
 // ==========================================
-
-async function sincronizarRecordatoriosCitas(db, emailFiltro = null) {
-  try {
-    const query = emailFiltro ? { usuario_id: emailFiltro } : {};
-    const eventos = await db.collection('eventos').find(query).toArray();
-
-    const hoy = new Date();
-    hoy.setHours(0, 0, 0, 0);
-    const manana = new Date(hoy);
-    manana.setDate(hoy.getDate() + 1);
-
-    const hoyStr = hoy.toISOString().slice(0, 10);
-    const mananaStr = manana.toISOString().slice(0, 10);
-
-    for (const ev of eventos) {
-      const fechaCita = ev.fecha_cita || (ev.fecha ? String(ev.fecha).slice(0, 10) : '');
-      if (!fechaCita) continue;
-
-      const evId = String(ev.id || ev._id || '');
-      let tipoAviso = null;
-      let tituloNotif = '';
-      let mensajeNotif = '';
-
-      if (fechaCita === hoyStr) {
-        tipoAviso = 'mismo_dia';
-        tituloNotif = `📅 ¡Hoy tienes cita médica!: ${ev.titulo}`;
-        mensajeNotif = `Cita programada hoy${ev.hora_cita ? ` a las ${ev.hora_cita}` : ''}${
-          ev.ubicacion ? ` en ${ev.ubicacion}` : ''
-        }.`;
-      } else if (fechaCita === mananaStr) {
-        tipoAviso = 'dia_antes';
-        tituloNotif = `🔔 Recordatorio (Mañana): ${ev.titulo}`;
-        mensajeNotif = `Tu cita médica es mañana (${fechaCita})${ev.hora_cita ? ` a las ${ev.hora_cita}` : ''}${
-          ev.ubicacion ? ` en ${ev.ubicacion}` : ''
-        }.`;
-      }
-
-      if (tipoAviso) {
-        const keyUnica = `${evId}_${tipoAviso}_${hoyStr}`;
-        const yaNotificado = await db.collection('notificaciones').findOne({
-          recordatorio_key: keyUnica
-        });
-
-        if (!yaNotificado) {
-          await db.collection('notificaciones').insertOne({
-            id: crypto.randomBytes(8).toString('hex'),
-            recordatorio_key: keyUnica,
-            modulo: 'citas',
-            user_email: ev.usuario_id || emailFiltro || '',
-            titulo: tituloNotif,
-            mensaje: mensajeNotif,
-            ubicacion: ev.ubicacion || '',
-            maps_url: ev.maps_url || '',
-            tipo: tipoAviso === 'mismo_dia' ? 'alerta' : 'recordatorio',
-            leida: false,
-            eliminada: false,
-            fecha: new Date().toISOString()
-          });
-        }
-      }
-    }
-  } catch (_) {}
-}
 
 app.get('/api/eventos', async (req, res) => {
   try {
     const email = req.headers['x-user-email'] ? resolverEmail(req) : null;
     const db = getDB();
-    await sincronizarRecordatoriosCitas(db, email);
+    await sincronizarTodasLasNotificaciones(db);
 
     const filtro = email ? { usuario_id: email } : {};
     const docs = await db.collection('eventos').find(filtro).sort({ fecha_cita: 1, hora_cita: 1 }).toArray();
@@ -914,7 +871,7 @@ app.post('/api/eventos', async (req, res) => {
 
     const db = getDB();
     await db.collection('eventos').insertOne({ ...nuevoEvento });
-    await sincronizarRecordatoriosCitas(db, email);
+    await sincronizarTodasLasNotificaciones(db);
 
     return res.status(201).json({
       mensaje: 'Cita médica guardada exitosamente.',
@@ -942,33 +899,28 @@ app.delete('/api/eventos/:id', async (req, res) => {
 });
 
 // ==========================================
-// 7. NOTIFICACIONES (SINCRONIZADAS CON BORRADO LÓGICO)
+// 7. NOTIFICACIONES (SINCRONIZACIÓN EXACTA)
 // ==========================================
 
 async function sincronizarTodasLasNotificaciones(db) {
   try {
-    const ahora = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
-    const hoyStr = `${ahora.getFullYear()}-${String(ahora.getMonth() + 1).padStart(2, '0')}-${String(ahora.getDate()).padStart(2, '0')}`;
+    const { ahora, diaHoy, hoyStr, minutosAhora } = obtenerTiempoMexico();
 
-    const manana = new Date(ahora);
-    manana.setDate(ahora.getDate() + 1);
-    const mananaStr = `${manana.getFullYear()}-${String(manana.getMonth() + 1).padStart(2, '0')}-${String(manana.getDate()).padStart(2, '0')}`;
-
-    const diasSemana = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
-    const diaHoy = diasSemana[ahora.getDay()];
-    const minutosAhora = ahora.getHours() * 60 + ahora.getMinutes();
-
-    // A. MEDICAMENTOS: UNA SOLA VEZ A SU HORA EXACTA (ventana de 5 min)
+    // A. MEDICAMENTOS: RESPETA DÍAS ESPECÍFICOS (EJ. SOLO SÁBADO), FECHAS Y TOMAS YA COMPLETADAS
     const medicamentos = await db.collection('medicamentos').find({}).toArray();
     for (const med of medicamentos) {
-      const diasNorm = (med.dias || []).map((d) => String(d).toLowerCase());
-      const aplicaHoy =
-        diasNorm.length === 0 ||
-        diasNorm.includes(diaHoy) ||
-        diasNorm.includes('diario') ||
-        diasNorm.includes('todos');
+      const diasNorm = normalizarDias(med.dias);
 
-      if (!aplicaHoy) continue;
+      // Si tiene días definidos (ej. ['sábado']) y hoy NO es ese día, saltar por completo
+      if (diasNorm.length > 0 && !diasNorm.includes('todos') && !diasNorm.includes('diario')) {
+        if (!diasNorm.includes(diaHoy)) continue;
+      }
+
+      // Validar rango fecha_inicio y fecha_fin si existen
+      const fechaInicio = med.fecha_inicio ? String(med.fecha_inicio).slice(0, 10) : null;
+      const fechaFin = med.fecha_fin ? String(med.fecha_fin).slice(0, 10) : null;
+      if (fechaInicio && hoyStr < fechaInicio) continue;
+      if (fechaFin && hoyStr > fechaFin) continue;
 
       let listaHoras = [];
       if (Array.isArray(med.horas) && med.horas.length) listaHoras = med.horas;
@@ -978,6 +930,8 @@ async function sincronizarTodasLasNotificaciones(db) {
       else if (med.hora) listaHoras = [String(med.hora)];
 
       const medId = String(med.id || med._id || med.nombre || '');
+      const historial = med.tomas_historial && typeof med.tomas_historial === 'object' ? med.tomas_historial : {};
+      const tomadasEnDoc = Array.isArray(historial[hoyStr]) ? historial[hoyStr] : [];
 
       for (const rawHora of listaHoras) {
         const match = String(rawHora).match(/(\d{1,2}):(\d{2})/);
@@ -988,7 +942,9 @@ async function sincronizarTodasLasNotificaciones(db) {
         const horaStr = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
         const dif = minutosAhora - (h * 60 + m);
 
-        // Si esta dosis ya fue marcada como tomada hoy (en web o móvil), omitir alerta
+        // Si esta dosis ya fue marcada como tomada hoy (en doc o en colección tomas_medicamentos), omitir
+        if (tomadasEnDoc.includes(horaStr)) continue;
+
         const yaTomado = await db.collection('tomas_medicamentos').findOne({
           medicamento_id: medId,
           fecha: hoyStr,
@@ -997,7 +953,7 @@ async function sincronizarTodasLasNotificaciones(db) {
         });
         if (yaTomado) continue;
 
-        if (dif >= 0 && dif <= 5) {
+        if (dif === 0 || dif === 1) {
           const keyUnica = `med_${medId}_${hoyStr}_${horaStr}`;
           const yaExiste = await db.collection('notificaciones').findOne({ recordatorio_key: keyUnica });
           if (!yaExiste) {
@@ -1006,7 +962,7 @@ async function sincronizarTodasLasNotificaciones(db) {
               recordatorio_key: keyUnica,
               modulo: 'medicamentos',
               user_email: med.usuario_id || med.user_email || '',
-              titulo: `💊 ¡Es hora de tomar ${med.nombre}!`,
+              titulo: `Es hora de tomar ${med.nombre}`,
               mensaje: `Dosis: ${med.dosis || 'según indicación'} — Horario: ${horaStr} hrs.`,
               tipo: 'alerta',
               leida: false,
@@ -1018,19 +974,26 @@ async function sincronizarTodasLasNotificaciones(db) {
       }
     }
 
-    // B. CITAS MÉDICAS: 24 HORAS ANTES Y A LA HORA EXACTA DEL DÍA DE LA CITA
+    // B. CITAS MÉDICAS: ÚNICAMENTE 24 HORAS ANTES (1440 MIN) Y A LA HORA DE LA CITA
     const eventos = await db.collection('eventos').find({}).toArray();
     for (const ev of eventos) {
       const fechaCita = ev.fecha_cita || (ev.fecha ? String(ev.fecha).slice(0, 10) : '');
-      if (!fechaCita) continue;
+      if (!fechaCita || !/^\d{4}-\d{2}-\d{2}$/.test(fechaCita)) continue;
 
+      const horaRaw = String(ev.hora_cita || ev.hora || '').trim();
+      if (!/^\d{1,2}:\d{2}/.test(horaRaw)) continue;
+
+      const [anioC, mesC, diaC] = fechaCita.split('-').map(Number);
+      const [horaC, minC] = horaRaw.split(':').map(Number);
+      const horaCitaStr = `${String(horaC).padStart(2, '0')}:${String(minC).padStart(2, '0')}`;
+
+      const fechaHoraCita = new Date(anioC, mesC - 1, diaC, horaC, minC, 0);
+      const difMinutosRestantes = Math.floor((fechaHoraCita.getTime() - ahora.getTime()) / 60000);
       const evId = String(ev.id || ev._id || '');
-      const horaRef = ev.hora_cita && /^\d{1,2}:\d{2}/.test(ev.hora_cita) ? ev.hora_cita : '09:00';
-      const [ch, cm] = horaRef.split(':').map(Number);
-      const difMinutos = minutosAhora - (ch * 60 + cm);
 
-      if (fechaCita === mananaStr && difMinutos >= 0 && difMinutos <= 5) {
-        const keyUnica = `cita_24h_${evId}_${fechaCita}`;
+      // 1) Aviso exacto 24 horas antes (1440 minutos antes)
+      if (difMinutosRestantes <= 1440 && difMinutosRestantes >= 1439) {
+        const keyUnica = `cita_24h_${evId}_${fechaCita}_${horaCitaStr}`;
         const yaExiste = await db.collection('notificaciones').findOne({ recordatorio_key: keyUnica });
         if (!yaExiste) {
           await db.collection('notificaciones').insertOne({
@@ -1038,8 +1001,8 @@ async function sincronizarTodasLasNotificaciones(db) {
             recordatorio_key: keyUnica,
             modulo: 'citas',
             user_email: ev.usuario_id || '',
-            titulo: `🔔 Aviso de Cita (en 24 hrs): ${ev.titulo}`,
-            mensaje: `Mañana${ev.hora_cita ? ` a las ${ev.hora_cita} hrs` : ''}${ev.ubicacion ? ` en ${ev.ubicacion}` : ''}.`,
+            titulo: `Aviso de Cita (en 24 hrs): ${ev.titulo}`,
+            mensaje: `Mañana a las ${horaCitaStr} hrs${ev.ubicacion ? ` en ${ev.ubicacion}` : ''}.`,
             ubicacion: ev.ubicacion || '',
             tipo: 'recordatorio',
             leida: false,
@@ -1049,8 +1012,9 @@ async function sincronizarTodasLasNotificaciones(db) {
         }
       }
 
-      if (fechaCita === hoyStr && difMinutos >= 0 && difMinutos <= 5) {
-        const keyUnica = `cita_hoy_${evId}_${fechaCita}`;
+      // 2) Aviso a la hora exacta el día de la cita
+      if (difMinutosRestantes <= 0 && difMinutosRestantes >= -1) {
+        const keyUnica = `cita_hoy_${evId}_${fechaCita}_${horaCitaStr}`;
         const yaExiste = await db.collection('notificaciones').findOne({ recordatorio_key: keyUnica });
         if (!yaExiste) {
           await db.collection('notificaciones').insertOne({
@@ -1058,8 +1022,8 @@ async function sincronizarTodasLasNotificaciones(db) {
             recordatorio_key: keyUnica,
             modulo: 'citas',
             user_email: ev.usuario_id || '',
-            titulo: `📅 ¡Es hora de tu cita!: ${ev.titulo}`,
-            mensaje: `Cita programada hoy${ev.hora_cita ? ` a las ${ev.hora_cita} hrs` : ''}${ev.ubicacion ? ` en ${ev.ubicacion}` : ''}.`,
+            titulo: `Es hora de tu cita: ${ev.titulo}`,
+            mensaje: `Cita programada hoy a las ${horaCitaStr} hrs${ev.ubicacion ? ` en ${ev.ubicacion}` : ''}.`,
             ubicacion: ev.ubicacion || '',
             tipo: 'alerta',
             leida: false,
@@ -1113,43 +1077,41 @@ app.post('/api/notificaciones', async (req, res) => {
 
     const db = getDB();
     const hoyStr = fechaHoyMexico();
-    const tituloStr = String(titulo);
-    const mensajeStr = mensaje ? String(mensaje) : '';
+    const tituloStr = String(titulo).trim();
+    const mensajeStr = mensaje ? String(mensaje).trim() : '';
 
-    // 1. Evitar duplicado entre alerta del servidor y alerta enviada por la app móvil
-    const matchHora = tituloStr.match(/tomar\s+(.+?)!/i);
-    if (matchHora) {
+    // 1. Evitar duplicados de alerta de hora de medicamento (Servidor vs Móvil)
+    const matchHora = tituloStr.match(/(?:tomar|medicamento:?)\s+(.+?)(?:!|$)/i);
+    if (matchHora && !/tomado/i.test(tituloStr)) {
       const nombreMed = matchHora[1].trim();
-      const med = await db.collection('medicamentos').findOne({
-        nombre: { $regex: new RegExp(`^${nombreMed}$`, 'i') }
+      const yaExisteHora = await db.collection('notificaciones').findOne({
+        modulo: 'medicamentos',
+        titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') },
+        fecha: { $gte: `${hoyStr}T00:00:00` }
       });
-      if (med && Array.isArray(med.horas) && med.horas.length > 0) {
-        const medId = String(med._id || med.id || '');
-        const keyEstandar = `med_${medId}_${hoyStr}_${med.horas[0]}`;
-        const yaExisteEstandar = await db.collection('notificaciones').findOne({
-          $or: [
-            { recordatorio_key: keyEstandar },
-            { titulo: { $regex: new RegExp(`tomar\\s+${nombreMed}!`, 'i') }, fecha: { $gte: `${hoyStr}T00:00:00` } }
-          ]
-        });
-        if (yaExisteEstandar) {
-          const idEx = String(yaExisteEstandar.id || yaExisteEstandar._id || '');
-          return res.json({ ...yaExisteEstandar, id: idEx, _id: idEx });
-        }
+      if (yaExisteHora) {
+        const idEx = String(yaExisteHora.id || yaExisteHora._id || '');
+        return res.json({ ...yaExisteHora, id: idEx, _id: idEx });
       }
     }
 
-    // 2. Si la app móvil avisa "Medicamento Tomado", sincronizar automáticamente tomas_medicamentos para la Web
+    // 2. Evitar duplicados de confirmación "Medicamento Tomado" y sincronizar persistencia
     if (/medicamento tomado/i.test(tituloStr)) {
-      const matchTomado = mensajeStr.match(/marc[oó]\s+(.+?)\s*\(/i);
-      if (matchTomado) {
-        const nombreMed = matchTomado[1].trim();
+      const matchNombre =
+        mensajeStr.match(/marc[oó]\s+(.+?)\s*\(/i) ||
+        tituloStr.match(/tomado:\s*(.+)$/i);
+
+      if (matchNombre) {
+        const nombreMed = matchNombre[1].trim();
         const med = await db.collection('medicamentos').findOne({
-          nombre: { $regex: new RegExp(`^${nombreMed}$`, 'i') }
+          nombre: { $regex: new RegExp(`^${nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
         });
+
         if (med) {
           const medId = String(med._id || med.id || '');
           const horaObj = Array.isArray(med.horas) && med.horas.length > 0 ? med.horas[0] : '08:00';
+          const keyToma = `toma_${medId}_${hoyStr}_${horaObj}`;
+
           await db.collection('tomas_medicamentos').updateOne(
             { medicamento_id: medId, fecha: hoyStr, hora: horaObj },
             {
@@ -1165,6 +1127,34 @@ app.post('/api/notificaciones', async (req, res) => {
             },
             { upsert: true }
           );
+
+          const historial = med.tomas_historial && typeof med.tomas_historial === 'object' ? { ...med.tomas_historial } : {};
+          const setDia = new Set(Array.isArray(historial[hoyStr]) ? historial[hoyStr] : []);
+          setDia.add(horaObj);
+          historial[hoyStr] = [...setDia];
+
+          await db.collection('medicamentos').updateMany(filtroIdMongo(medId), {
+            $set: { tomas_historial: historial, horas_tomadas_hoy: historial[hoyStr] }
+          });
+
+          const yaExisteTomaNotif = await db.collection('notificaciones').findOne({
+            $or: [
+              { recordatorio_key: keyToma },
+              {
+                titulo: { $regex: /medicamento tomado/i },
+                $or: [
+                  { titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } },
+                  { mensaje: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } }
+                ],
+                fecha: { $gte: `${hoyStr}T00:00:00` }
+              }
+            ]
+          });
+
+          if (yaExisteTomaNotif) {
+            const idEx = String(yaExisteTomaNotif.id || yaExisteTomaNotif._id || '');
+            return res.json({ ...yaExisteTomaNotif, id: idEx, _id: idEx });
+          }
         }
       }
     }
@@ -1276,114 +1266,37 @@ app.get('/api/contactos', async (req, res) => {
   return res.json(Array.isArray(contactos) ? contactos : []);
 });
 
-app.post('/api/notificaciones', async (req, res) => {
-  try {
-    const { titulo, mensaje, tipo, modulo, recordatorio_key, ubicacion } = req.body || {};
-    if (!titulo) {
-      return res.status(422).json({ mensaje: 'El título es obligatorio.' });
-    }
-
-    const db = getDB();
-    const hoyStr = fechaHoyMexico();
-    const tituloStr = String(titulo).trim();
-    const mensajeStr = mensaje ? String(mensaje).trim() : '';
-
-    // 1. Evitar duplicados de alerta de hora de medicamento (Servidor vs Móvil)
-    const matchHora = tituloStr.match(/(?:tomar|medicamento:?)\s+(.+?)(?:!|$)/i);
-    if (matchHora && !/tomado/i.test(tituloStr)) {
-      const nombreMed = matchHora[1].trim();
-      const yaExisteHora = await db.collection('notificaciones').findOne({
-        modulo: 'medicamentos',
-        titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') },
-        fecha: { $gte: `${hoyStr}T00:00:00` }
-      });
-      if (yaExisteHora) {
-        const idEx = String(yaExisteHora.id || yaExisteHora._id || '');
-        return res.json({ ...yaExisteHora, id: idEx, _id: idEx });
-      }
-    }
-
-    // 2. Evitar duplicados de confirmación "Medicamento Tomado" y sincronizar tomas_medicamentos
-    if (/medicamento tomado/i.test(tituloStr)) {
-      const matchNombre =
-        mensajeStr.match(/marc[oó]\s+(.+?)\s*\(/i) ||
-        tituloStr.match(/tomado:\s*(.+)$/i);
-
-      if (matchNombre) {
-        const nombreMed = matchNombre[1].trim();
-        const med = await db.collection('medicamentos').findOne({
-          nombre: { $regex: new RegExp(`^${nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
-        });
-
-        if (med) {
-          const medId = String(med._id || med.id || '');
-          const horaObj = Array.isArray(med.horas) && med.horas.length > 0 ? med.horas[0] : '08:00';
-          const keyToma = `toma_${medId}_${hoyStr}_${horaObj}`;
-
-          await db.collection('tomas_medicamentos').updateOne(
-            { medicamento_id: medId, fecha: hoyStr, hora: horaObj },
-            {
-              $set: {
-                medicamento_id: medId,
-                nombre_medicamento: med.nombre,
-                fecha: hoyStr,
-                hora: horaObj,
-                tomado: true,
-                origen: 'App Móvil',
-                updated_at: new Date().toISOString()
-              }
-            },
-            { upsert: true }
-          );
-
-          const yaExisteTomaNotif = await db.collection('notificaciones').findOne({
-            $or: [
-              { recordatorio_key: keyToma },
-              {
-                titulo: { $regex: /medicamento tomado/i },
-                $or: [
-                  { titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } },
-                  { mensaje: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } }
-                ],
-                fecha: { $gte: `${hoyStr}T00:00:00` }
-              }
-            ]
-          });
-
-          if (yaExisteTomaNotif) {
-            const idEx = String(yaExisteTomaNotif.id || yaExisteTomaNotif._id || '');
-            return res.json({ ...yaExisteTomaNotif, id: idEx, _id: idEx });
-          }
-        }
-      }
-    }
-
-    if (recordatorio_key) {
-      const existente = await db.collection('notificaciones').findOne({ recordatorio_key });
-      if (existente) {
-        const idExistente = String(existente.id || existente._id || '');
-        return res.json({ ...existente, id: idExistente, _id: idExistente });
-      }
-    }
-
-    const nueva = {
-      id: crypto.randomBytes(8).toString('hex'),
-      recordatorio_key: recordatorio_key || '',
-      modulo: modulo || 'general',
-      titulo: tituloStr,
-      mensaje: mensajeStr,
-      ubicacion: ubicacion ? String(ubicacion) : '',
-      tipo: tipo || 'recordatorio',
-      leida: false,
-      eliminada: false,
-      fecha: new Date().toISOString()
-    };
-
-    await db.collection('notificaciones').insertOne({ ...nueva });
-    return res.status(201).json(nueva);
-  } catch (error) {
-    return res.status(500).json({ mensaje: 'Error al guardar notificación', error: error.message });
+app.post('/api/contactos', async (req, res) => {
+  const { nombre, relacion, telefono } = req.body || {};
+  if (!nombre || !relacion || !telefono) {
+    return res.status(422).json({ mensaje: 'nombre, relacion y telefono son obligatorios.' });
   }
+
+  const email = resolverEmail(req);
+  const nuevoContacto = {
+    id: crypto.randomBytes(8).toString('hex'),
+    nombre: String(nombre).trim(),
+    relacion: String(relacion).trim(),
+    telefono: String(telefono).trim()
+  };
+
+  try {
+    const db = getDB();
+    const userDb = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
+    if (userDb) {
+      const actuales = Array.isArray(userDb.contactos_emergencia) ? userDb.contactos_emergencia : [];
+      actuales.push(nuevoContacto);
+      await db.collection('usuarios').updateOne(
+        { $or: [{ email }, { correo: email }] },
+        { $set: { contactos_emergencia: actuales } }
+      );
+    }
+  } catch (_) {}
+
+  return res.status(201).json({
+    mensaje: 'Contacto de emergencia guardado',
+    contacto: nuevoContacto
+  });
 });
 
 app.put('/api/contactos/:id', async (req, res) => {
@@ -1436,15 +1349,9 @@ app.delete('/api/contactos/:id', async (req, res) => {
   return res.json({ mensaje: 'Contacto eliminado con éxito' });
 });
 
-
 // ==========================================
-// 9. MEDICAMENTOS (CRUD + SINCRONIZACIÓN DE TOMAS WEB/MÓVIL)
+// 9. MEDICAMENTOS (CRUD + PERSISTENCIA REAL WEB/MÓVIL)
 // ==========================================
-
-function fechaHoyMexico() {
-  const ahora = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
-  return `${ahora.getFullYear()}-${String(ahora.getMonth() + 1).padStart(2, '0')}-${String(ahora.getDate()).padStart(2, '0')}`;
-}
 
 app.get('/api/medicamentos', async (req, res) => {
   try {
@@ -1461,11 +1368,24 @@ app.get('/api/medicamentos', async (req, res) => {
     const medicamentos = docs.map((item) => {
       const id = String(item._id || item.id || '');
       const horas = Array.isArray(item.horas) ? item.horas : [];
-      const horasTomadas = horas.filter((h) => mapaTomas.has(`${id}_${h}`));
+      const diasLimpios = normalizarDias(item.dias);
+      const historial = item.tomas_historial && typeof item.tomas_historial === 'object'
+        ? { ...item.tomas_historial }
+        : {};
+
+      const setHoy = new Set(Array.isArray(historial[hoyStr]) ? historial[hoyStr] : []);
+      horas.forEach((h) => {
+        if (mapaTomas.has(`${id}_${h}`)) setHoy.add(h);
+      });
+      historial[hoyStr] = [...setHoy];
+
+      const horasTomadas = historial[hoyStr];
       return {
         ...item,
         id,
         _id: id,
+        dias: diasLimpios,
+        tomas_historial: historial,
         horas_tomadas_hoy: horasTomadas,
         tomado_hoy: horas.length > 0 && horasTomadas.length >= horas.length
       };
@@ -1487,6 +1407,9 @@ app.post('/api/medicamentos', async (req, res) => {
     const email = req.headers['x-user-email'] || req.body.user_email || null;
     const now = ahoraDateTime();
     const horasLimpias = formatearHoras(horas);
+    const diasLimpios = Array.isArray(dias) && dias.length > 0
+      ? normalizarDias(dias)
+      : ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'];
 
     const data = {
       user_email: email ? String(email).trim().toLowerCase() : null,
@@ -1494,13 +1417,13 @@ app.post('/api/medicamentos', async (req, res) => {
       dosis: String(dosis),
       unidad: unidad || 'tableta(s)',
       instrucciones: instrucciones || 'Sin indicaciones',
-      frecuencia: frecuencia || 'Diario',
-      dias: Array.isArray(dias)
-        ? dias
-        : ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'],
+      frecuencia: diasLimpios.length >= 7 ? 'Diario' : (frecuencia || 'Personalizado'),
+      dias: diasLimpios,
       horas: horasLimpias,
-      fecha_inicio: fecha_inicio || null,
-      fecha_fin: fecha_fin || null,
+      fecha_inicio: fecha_inicio ? String(fecha_inicio).slice(0, 10) : null,
+      fecha_fin: fecha_fin ? String(fecha_fin).slice(0, 10) : null,
+      tomas_historial: {},
+      horas_tomadas_hoy: [],
       created_at: now,
       updated_at: now
     };
@@ -1509,13 +1432,12 @@ app.post('/api/medicamentos', async (req, res) => {
     const result = await db.collection('medicamentos').insertOne(data);
     const stringId = String(result.insertedId);
 
-    // Disparar evaluación inmediata por si el horario coincide con el minuto actual
     await sincronizarTodasLasNotificaciones(db);
 
     return res.status(201).json({
       status: 'success',
       message: 'Medicamento guardado correctamente',
-      data: { ...data, id: stringId, _id: stringId, horas_tomadas_hoy: [], tomado_hoy: false }
+      data: { ...data, id: stringId, _id: stringId, tomado_hoy: false }
     });
   } catch (error) {
     return res.status(500).json({
@@ -1525,11 +1447,11 @@ app.post('/api/medicamentos', async (req, res) => {
   }
 });
 
-// MARCAR / DESMARCAR TOMA DEL DÍA (SINCRONIZADO ENTRE WEB Y MÓVIL)
+// MARCAR / DESMARCAR TOMA (PERSISTENTE EN MONGODB PARA WEB, MÓVIL Y RELOJ)
 app.post('/api/medicamentos/:id/tomar', async (req, res) => {
   try {
     const { id } = req.params;
-    const { hora, tomado = true, origen = 'sistema' } = req.body || {};
+    const { hora, tomado = true, origen = 'sistema', fecha } = req.body || {};
     const db = getDB();
 
     const med = await db.collection('medicamentos').findOne(filtroIdMongo(id));
@@ -1539,16 +1461,17 @@ app.post('/api/medicamentos/:id/tomar', async (req, res) => {
 
     const medId = String(med._id || med.id || id);
     const hoyStr = fechaHoyMexico();
+    const fechaObjetivo = fecha ? String(fecha).slice(0, 10) : hoyStr;
     const horaObjetivo = hora ? formatearHoras([hora])[0] : (med.horas?.[0] || '08:00');
     const estadoTomado = Boolean(tomado);
 
     await db.collection('tomas_medicamentos').updateOne(
-      { medicamento_id: medId, fecha: hoyStr, hora: horaObjetivo },
+      { medicamento_id: medId, fecha: fechaObjetivo, hora: horaObjetivo },
       {
         $set: {
           medicamento_id: medId,
           nombre_medicamento: med.nombre,
-          fecha: hoyStr,
+          fecha: fechaObjetivo,
           hora: horaObjetivo,
           tomado: estadoTomado,
           origen: String(origen),
@@ -1558,15 +1481,32 @@ app.post('/api/medicamentos/:id/tomar', async (req, res) => {
       { upsert: true }
     );
 
+    const historial = med.tomas_historial && typeof med.tomas_historial === 'object'
+      ? { ...med.tomas_historial }
+      : {};
+    const setDia = new Set(Array.isArray(historial[fechaObjetivo]) ? historial[fechaObjetivo] : []);
+    if (estadoTomado) setDia.add(horaObjetivo);
+    else setDia.delete(horaObjetivo);
+    historial[fechaObjetivo] = [...setDia];
+
+    const horasTomadasHoy = Array.isArray(historial[hoyStr]) ? historial[hoyStr] : [];
+
+    await db.collection('medicamentos').updateMany(filtroIdMongo(id), {
+      $set: {
+        tomas_historial: historial,
+        horas_tomadas_hoy: horasTomadasHoy
+      }
+    });
+
     if (estadoTomado) {
-      const keyToma = `toma_${medId}_${hoyStr}_${horaObjetivo}`;
+      const keyToma = `toma_${medId}_${fechaObjetivo}_${horaObjetivo}`;
       const yaNotificada = await db.collection('notificaciones').findOne({ recordatorio_key: keyToma });
       if (!yaNotificada) {
         await db.collection('notificaciones').insertOne({
           id: crypto.randomBytes(8).toString('hex'),
           recordatorio_key: keyToma,
           modulo: 'medicamentos',
-          titulo: `✅ Medicamento tomado: ${med.nombre}`,
+          titulo: `Medicamento tomado: ${med.nombre}`,
           mensaje: `Se registró la toma de ${med.dosis} ${med.unidad || ''} (${horaObjetivo} hrs) desde ${origen}.`,
           tipo: 'recordatorio',
           leida: false,
@@ -1579,9 +1519,11 @@ app.post('/api/medicamentos/:id/tomar', async (req, res) => {
     return res.json({
       status: 'success',
       medicamento_id: medId,
-      fecha: hoyStr,
+      fecha: fechaObjetivo,
       hora: horaObjetivo,
-      tomado: estadoTomado
+      tomado: estadoTomado,
+      tomas_historial: historial,
+      horas_tomadas_hoy: horasTomadasHoy
     });
   } catch (error) {
     return res.status(500).json({ status: 'error', message: error.message });
@@ -1609,11 +1551,16 @@ app.put('/api/medicamentos/:id', async (req, res) => {
     if (dosis !== undefined) updates.dosis = String(dosis);
     if (unidad !== undefined) updates.unidad = unidad;
     if (instrucciones !== undefined) updates.instrucciones = instrucciones;
-    if (frecuencia !== undefined) updates.frecuencia = frecuencia;
-    if (Array.isArray(dias)) updates.dias = dias;
+    if (Array.isArray(dias)) {
+      const diasLimpios = normalizarDias(dias);
+      updates.dias = diasLimpios;
+      updates.frecuencia = diasLimpios.length >= 7 ? 'Diario' : (frecuencia || 'Personalizado');
+    } else if (frecuencia !== undefined) {
+      updates.frecuencia = frecuencia;
+    }
     if (Array.isArray(horas)) updates.horas = formatearHoras(horas);
-    if (fecha_inicio !== undefined) updates.fecha_inicio = fecha_inicio;
-    if (fecha_fin !== undefined) updates.fecha_fin = fecha_fin;
+    if (fecha_inicio !== undefined) updates.fecha_inicio = fecha_inicio ? String(fecha_inicio).slice(0, 10) : null;
+    if (fecha_fin !== undefined) updates.fecha_fin = fecha_fin ? String(fecha_fin).slice(0, 10) : null;
 
     const db = getDB();
     await db.collection('medicamentos').updateOne(filtroIdMongo(id), { $set: updates });
