@@ -455,6 +455,10 @@ app.delete('/api/usuarios/:id', async (req, res) => {
 // 2.5 PERFILES DE PACIENTES (CREAR, LISTAR, EDITAR)
 // ==========================================
 
+// ==========================================
+// 2.5 PERFILES DE PACIENTES (CREAR, LISTAR, EDITAR)
+// ==========================================
+
 app.post('/api/pacientes', async (req, res) => {
   try {
     const cuidadorEmail = resolverEmail(req);
@@ -509,15 +513,71 @@ app.get('/api/pacientes', async (req, res) => {
     let pacientes = [];
 
     if (cuidadorEmail) {
-      pacientes = await db.collection('pacientes').find({ cuidador_email: cuidadorEmail }).toArray();
+      pacientes = await db
+        .collection('pacientes')
+        .find({ cuidador_email: cuidadorEmail })
+        .sort({ updated_at: -1, created_at: -1 })
+        .toArray();
     }
     if (pacientes.length === 0) {
-      pacientes = await db.collection('pacientes').find({}).sort({ updated_at: -1, created_at: -1 }).toArray();
+      pacientes = await db
+        .collection('pacientes')
+        .find({})
+        .sort({ updated_at: -1, created_at: -1 })
+        .toArray();
     }
 
-    return res.json(pacientes);
+    const normalizados = pacientes.map((p) => {
+      const id = String(p.id || p._id || '');
+      return { ...p, id, _id: id };
+    });
+
+    return res.json(normalizados);
   } catch (error) {
     return res.status(500).json({ mensaje: 'Error al obtener pacientes', error: error.message });
+  }
+});
+
+// IMPORTANTE: Esta ruta va ANTES de /api/pacientes/:id para que Express no tome "contacto-principal" como un :id
+app.put('/api/pacientes/contacto-principal', async (req, res) => {
+  try {
+    const { nombre, parentesco, telefono } = req.body || {};
+    if (!telefono) {
+      return res.status(422).json({ mensaje: 'El teléfono del contacto principal es obligatorio.' });
+    }
+
+    const cuidadorEmail = resolverEmail(req, '');
+    const db = getDB();
+
+    let paciente = null;
+    if (cuidadorEmail) {
+      paciente = await db.collection('pacientes').findOne(
+        { cuidador_email: cuidadorEmail },
+        { sort: { updated_at: -1, created_at: -1 } }
+      );
+    }
+    if (!paciente) {
+      paciente = await db.collection('pacientes').findOne(
+        {},
+        { sort: { updated_at: -1, created_at: -1 } }
+      );
+    }
+
+    if (!paciente) {
+      return res.status(404).json({ mensaje: 'No se encontró perfil de paciente.' });
+    }
+
+    const updates = {
+      contacto_emergencia_nombre: String(nombre || 'Contacto Emergencia').trim(),
+      contacto_emergencia_parentesco: String(parentesco || 'Familiar').trim(),
+      contacto_emergencia_telefono: String(telefono).trim(),
+      updated_at: new Date().toISOString()
+    };
+
+    await db.collection('pacientes').updateOne({ _id: paciente._id }, { $set: updates });
+    return res.json({ mensaje: 'Contacto principal actualizado correctamente', contacto: updates });
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al actualizar contacto principal', error: error.message });
   }
 });
 
@@ -569,33 +629,6 @@ app.put('/api/pacientes/:id', async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ mensaje: 'Error al actualizar paciente', error: error.message });
-  }
-});
-
-app.put('/api/pacientes/contacto-principal', async (req, res) => {
-  try {
-    const { nombre, parentesco, telefono } = req.body || {};
-    if (!telefono) {
-      return res.status(422).json({ mensaje: 'El teléfono del contacto principal es obligatorio.' });
-    }
-
-    const db = getDB();
-    const paciente = await db.collection('pacientes').findOne({}, { sort: { updated_at: -1, created_at: -1 } });
-    if (!paciente) {
-      return res.status(404).json({ mensaje: 'No se encontró perfil de paciente.' });
-    }
-
-    const updates = {
-      contacto_emergencia_nombre: String(nombre || 'Contacto Emergencia').trim(),
-      contacto_emergencia_parentesco: String(parentesco || 'Familiar').trim(),
-      contacto_emergencia_telefono: String(telefono).trim(),
-      updated_at: new Date().toISOString()
-    };
-
-    await db.collection('pacientes').updateOne({ _id: paciente._id }, { $set: updates });
-    return res.json({ mensaje: 'Contacto principal actualizado correctamente', contacto: updates });
-  } catch (error) {
-    return res.status(500).json({ mensaje: 'Error al actualizar contacto principal', error: error.message });
   }
 });
 // ==========================================
