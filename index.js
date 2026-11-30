@@ -455,10 +455,6 @@ app.delete('/api/usuarios/:id', async (req, res) => {
 // 2.5 PERFILES DE PACIENTES (CREAR, LISTAR, EDITAR)
 // ==========================================
 
-// ==========================================
-// 2.5 PERFILES DE PACIENTES (CREAR, LISTAR, EDITAR)
-// ==========================================
-
 app.post('/api/pacientes', async (req, res) => {
   try {
     const cuidadorEmail = resolverEmail(req);
@@ -631,6 +627,7 @@ app.put('/api/pacientes/:id', async (req, res) => {
     return res.status(500).json({ mensaje: 'Error al actualizar paciente', error: error.message });
   }
 });
+
 // ==========================================
 // 3. RESPALDOS LÓGICOS JSON
 // ==========================================
@@ -1448,6 +1445,12 @@ app.get('/api/medicamentos', async (req, res) => {
       const id = String(item._id || item.id || '');
       const horas = Array.isArray(item.horas) ? item.horas : [];
       const diasLimpios = normalizarDias(item.dias);
+      const fechaInicioEfectiva = item.fecha_inicio
+        ? String(item.fecha_inicio).slice(0, 10)
+        : item.created_at
+          ? String(item.created_at).slice(0, 10)
+          : hoyStr;
+
       const historial = item.tomas_historial && typeof item.tomas_historial === 'object'
         ? { ...item.tomas_historial }
         : {};
@@ -1464,6 +1467,7 @@ app.get('/api/medicamentos', async (req, res) => {
         id,
         _id: id,
         dias: diasLimpios,
+        fecha_inicio: fechaInicioEfectiva,
         tomas_historial: historial,
         horas_tomadas_hoy: horasTomadas,
         tomado_hoy: horas.length > 0 && horasTomadas.length >= horas.length
@@ -1485,6 +1489,7 @@ app.post('/api/medicamentos', async (req, res) => {
 
     const email = req.headers['x-user-email'] || req.body.user_email || null;
     const now = ahoraDateTime();
+    const hoyStr = fechaHoyMexico();
     const horasLimpias = formatearHoras(horas);
     const diasLimpios = Array.isArray(dias) && dias.length > 0
       ? normalizarDias(dias)
@@ -1499,7 +1504,7 @@ app.post('/api/medicamentos', async (req, res) => {
       frecuencia: diasLimpios.length >= 7 ? 'Diario' : (frecuencia || 'Personalizado'),
       dias: diasLimpios,
       horas: horasLimpias,
-      fecha_inicio: fecha_inicio ? String(fecha_inicio).slice(0, 10) : null,
+      fecha_inicio: fecha_inicio ? String(fecha_inicio).slice(0, 10) : hoyStr,
       fecha_fin: fecha_fin ? String(fecha_fin).slice(0, 10) : null,
       tomas_historial: {},
       horas_tomadas_hoy: [],
