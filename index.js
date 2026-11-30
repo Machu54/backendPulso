@@ -1434,16 +1434,25 @@ app.get('/api/medicamentos', async (req, res) => {
     const db = getDB();
     const hoyStr = fechaHoyMexico();
 
-    const [docs, tomasHoy] = await Promise.all([
+    const [docs, todasLasTomas] = await Promise.all([
       db.collection('medicamentos').find({}).toArray(),
-      db.collection('tomas_medicamentos').find({ fecha: hoyStr, tomado: true }).toArray()
+      db.collection('tomas_medicamentos').find({ tomado: true }).toArray()
     ]);
 
-    const mapaTomas = new Set(tomasHoy.map((t) => `${t.medicamento_id}_${t.hora}`));
+    const tomasPorMedYFecha = {};
+    for (const t of todasLasTomas) {
+      const mId = String(t.medicamento_id || '');
+      const f = String(t.fecha || '').slice(0, 10);
+      const h = t.hora ? formatearHoras([t.hora])[0] : '';
+      if (!mId || !f || !h) continue;
+      if (!tomasPorMedYFecha[mId]) tomasPorMedYFecha[mId] = {};
+      if (!tomasPorMedYFecha[mId][f]) tomasPorMedYFecha[mId][f] = new Set();
+      tomasPorMedYFecha[mId][f].add(h);
+    }
 
     const medicamentos = docs.map((item) => {
       const id = String(item._id || item.id || '');
-      const horas = Array.isArray(item.horas) ? item.horas : [];
+      const horas = Array.isArray(item.horas) ? formatearHoras(item.horas) : [];
       const diasLimpios = normalizarDias(item.dias);
       const fechaInicioEfectiva = item.fecha_inicio
         ? String(item.fecha_inicio).slice(0, 10)
@@ -1455,17 +1464,21 @@ app.get('/api/medicamentos', async (req, res) => {
         ? { ...item.tomas_historial }
         : {};
 
-      const setHoy = new Set(Array.isArray(historial[hoyStr]) ? historial[hoyStr] : []);
-      horas.forEach((h) => {
-        if (mapaTomas.has(`${id}_${h}`)) setHoy.add(h);
-      });
-      historial[hoyStr] = [...setHoy];
+      const fechasMed = tomasPorMedYFecha[id] || {};
+      for (const [fechaKey, setHoras] of Object.entries(fechasMed)) {
+        const prev = new Set(
+          Array.isArray(historial[fechaKey]) ? formatearHoras(historial[fechaKey]) : []
+        );
+        setHoras.forEach((h) => prev.add(h));
+        historial[fechaKey] = [...prev];
+      }
 
-      const horasTomadas = historial[hoyStr];
+      const horasTomadas = Array.isArray(historial[hoyStr]) ? historial[hoyStr] : [];
       return {
         ...item,
         id,
         _id: id,
+        horas,
         dias: diasLimpios,
         fecha_inicio: fechaInicioEfectiva,
         tomas_historial: historial,
@@ -1534,19 +1547,25 @@ app.post('/api/medicamentos', async (req, res) => {
 // MARCAR / DESMARCAR TOMA (PERSISTENTE EN MONGODB PARA WEB, MÓVIL Y RELOJ)
 app.post('/api/medicamentos/:id/tomar', async (req, res) => {
   try {
-    const { id } = req.params;
+    const rawId = String(req.params.id || '');
+    const idLimpio = rawId.replace(/-\d{1,2}:\d{2}$/, '');
     const { hora, tomado = true, origen = 'sistema', fecha } = req.body || {};
     const db = getDB();
 
-    const med = await db.collection('medicamentos').findOne(filtroIdMongo(id));
+    const med = await db.collection('medicamentos').findOne(filtroIdMongo(idLimpio));
     if (!med) {
       return res.status(404).json({ status: 'error', message: 'Medicamento no encontrado' });
     }
 
-    const medId = String(med._id || med.id || id);
+    const medId = String(med._id || med.id || idLimpio);
     const hoyStr = fechaHoyMexico();
     const fechaObjetivo = fecha ? String(fecha).slice(0, 10) : hoyStr;
-    const horaObjetivo = hora ? formatearHoras([hora])[0] : (med.horas?.[0] || '08:00');
+    const horaExtraidaDeId = rawId.match(/-(\d{1,2}:\d{2})$/)?.[1];
+    const horaObjetivo = hora
+      ? formatearHoras([hora])[0]
+      : horaExtraidaDeId
+        ? formatearHoras([horaExtraidaDeId])[0]
+        : (med.horas?.[0] || '08:00');
     const estadoTomado = Boolean(tomado);
 
     await db.collection('tomas_medicamentos').updateOne(
@@ -1568,14 +1587,16 @@ app.post('/api/medicamentos/:id/tomar', async (req, res) => {
     const historial = med.tomas_historial && typeof med.tomas_historial === 'object'
       ? { ...med.tomas_historial }
       : {};
-    const setDia = new Set(Array.isArray(historial[fechaObjetivo]) ? historial[fechaObjetivo] : []);
+    const setDia = new Set(
+      Array.isArray(historial[fechaObjetivo]) ? formatearHoras(historial[fechaObjetivo]) : []
+    );
     if (estadoTomado) setDia.add(horaObjetivo);
     else setDia.delete(horaObjetivo);
     historial[fechaObjetivo] = [...setDia];
 
     const horasTomadasHoy = Array.isArray(historial[hoyStr]) ? historial[hoyStr] : [];
 
-    await db.collection('medicamentos').updateMany(filtroIdMongo(id), {
+    await db.collection('medicamentos').updateMany(filtroIdMongo(medId), {
       $set: {
         tomas_historial: historial,
         horas_tomadas_hoy: horasTomadasHoy
@@ -1690,7 +1711,6 @@ app.delete('/api/medicamentos/:id', async (req, res) => {
     });
   }
 });
-
 // ==========================================
 // 10. CHAT MÉDICO EN VIVO
 // ==========================================
