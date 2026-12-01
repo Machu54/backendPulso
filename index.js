@@ -55,7 +55,7 @@ async function verificarPassword(passwordPlana, hashGuardado) {
   return passStr === hashStr;
 }
 
-function resolverEmail(req, defaultEmail = 'admin@pulso.com') {
+function resolverEmail(req, defaultEmail = 'ivan@pulso.com') {
   if (req.headers['x-user-email']) {
     return String(req.headers['x-user-email']).trim().toLowerCase();
   }
@@ -181,6 +181,7 @@ app.post('/api/iniciar-sesion', async (req, res) => {
 
     const nombre = usuario.nombre || usuario.name || 'Usuario Pulso';
     const tokenAcceso = crypto.randomBytes(30).toString('hex');
+    const rolSeguro = usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador';
 
     return res.json({
       mensaje: 'Inicio de sesión exitoso',
@@ -196,7 +197,7 @@ app.post('/api/iniciar-sesion', async (req, res) => {
           usuario.foto ||
           usuario.avatar ||
           `https://ui-avatars.com/api/?name=${encodeURIComponent(nombre)}&background=0D8ABC&color=fff`,
-        rol: usuario.rol || 'administrador'
+        rol: rolSeguro
       }
     });
   } catch (error) {
@@ -227,10 +228,12 @@ app.get('/api/usuario', async (req, res) => {
     if (!usuario) return res.json(null);
 
     const id = String(usuario.id || usuario._id || usuario.email || '');
+    const rolSeguro = usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador';
     return res.json({
       ...usuario,
       id,
       _id: id,
+      rol: rolSeguro,
       nombre: usuario.nombre || usuario.name || 'Usuario Pulso',
       name: usuario.nombre || usuario.name || 'Usuario Pulso'
     });
@@ -270,6 +273,7 @@ app.put('/api/perfil', async (req, res) => {
     const userActualizado = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
 
     const { password: _, ...sinPass } = datosPerfil;
+    const rolSeguro = userActualizado?.rol && userActualizado.rol !== 'administrador' ? userActualizado.rol : 'cuidador';
 
     return res.json({
       mensaje: 'Perfil actualizado exitosamente',
@@ -279,7 +283,7 @@ app.put('/api/perfil', async (req, res) => {
         email,
         telefono,
         avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(nombre || 'Usuario')}&background=0D8ABC&color=fff`,
-        rol: userActualizado?.rol || 'administrador',
+        rol: rolSeguro,
         ...sinPass
       }
     });
@@ -294,7 +298,12 @@ app.get('/api/usuarios', async (req, res) => {
   try {
     const listaMongo = await db.collection('usuarios').find({}, { projection: { password: 0, contrasena: 0 } }).toArray();
     if (listaMongo.length > 0) {
-      return res.json(listaMongo);
+      return res.json(
+        listaMongo.map((u) => ({
+          ...u,
+          rol: u.rol && u.rol !== 'administrador' ? u.rol : 'cuidador'
+        }))
+      );
     }
   } catch (_) {}
 
@@ -312,24 +321,13 @@ app.get('/api/usuarios', async (req, res) => {
       estado: 'activo'
     },
     {
-      id: 'admin@pulso.com',
-      _id: 'admin@pulso.com',
-      nombre: 'Juanito Admin',
-      name: 'Juanito Admin',
-      email: 'admin@pulso.com',
-      password: passwordDefault,
-      rol: 'administrador',
-      telefono: '3312345678',
-      estado: 'activo'
-    },
-    {
       id: 'alejandromixer17@gmail.com',
       _id: 'alejandromixer17@gmail.com',
       nombre: 'Alejandro Mixteco',
       name: 'Alejandro Mixteco',
       email: 'alejandromixer17@gmail.com',
       password: passwordDefault,
-      rol: 'paciente',
+      rol: 'cuidador',
       telefono: '3349815977',
       estado: 'activo'
     }
@@ -354,7 +352,8 @@ app.post('/api/usuarios', async (req, res) => {
       fecha_aceptacion_legal
     } = req.body || {};
 
-    const rolesValidos = ['administrador', 'paciente', 'cuidador', 'doctor', 'familiar'];
+    const rolesValidos = ['paciente', 'cuidador', 'doctor', 'familiar'];
+    const rolNormalizado = rol ? String(rol).trim().toLowerCase() : 'cuidador';
 
     if (!nombre || String(nombre).trim().length < 3) {
       return res.status(422).json({ mensaje: 'El nombre completo es obligatorio (mínimo 3 caracteres).' });
@@ -362,8 +361,8 @@ app.post('/api/usuarios', async (req, res) => {
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
       return res.status(422).json({ mensaje: 'Ingresa un correo electrónico válido.' });
     }
-    if (!rol || !rolesValidos.includes(String(rol).toLowerCase())) {
-      return res.status(422).json({ mensaje: 'Selecciona un rol válido (cuidador, familiar o doctor).' });
+    if (!rolesValidos.includes(rolNormalizado)) {
+      return res.status(422).json({ mensaje: 'Selecciona un rol válido (cuidador, familiar, doctor o paciente).' });
     }
     if (!password || String(password).length < 8) {
       return res.status(422).json({ mensaje: 'La contraseña debe tener al menos 8 caracteres.' });
@@ -389,7 +388,7 @@ app.post('/api/usuarios', async (req, res) => {
       email: emailLower,
       correo: emailLower,
       password: hash,
-      rol: String(rol).toLowerCase(),
+      rol: rolNormalizado,
       telefono: telefono ? String(telefono).trim() : '',
       acepto_privacidad: Boolean(acepto_privacidad),
       fecha_aceptacion_legal: fecha_aceptacion_legal || new Date().toISOString(),
@@ -420,7 +419,10 @@ app.put('/api/usuarios/:id', async (req, res) => {
       datosActualizar.nombre = nombre;
       datosActualizar.name = nombre;
     }
-    if (rol !== undefined) datosActualizar.rol = String(rol).toLowerCase();
+    if (rol !== undefined) {
+      const r = String(rol).toLowerCase();
+      datosActualizar.rol = r === 'administrador' ? 'cuidador' : r;
+    }
     if (telefono !== undefined) datosActualizar.telefono = telefono;
     if (estado !== undefined) datosActualizar.estado = estado;
     if (password) datosActualizar.password = await cifrarPasswordLaravel(password);
@@ -452,7 +454,7 @@ app.delete('/api/usuarios/:id', async (req, res) => {
 });
 
 // ==========================================
-// 2.5 PERFILES DE PACIENTES (CREAR, LISTAR, EDITAR)
+// 2.5 PERFILES DE PACIENTES (ACCESO ABIERTO A CUALQUIER CUENTA)
 // ==========================================
 
 app.post('/api/pacientes', async (req, res) => {
@@ -504,24 +506,12 @@ app.post('/api/pacientes', async (req, res) => {
 
 app.get('/api/pacientes', async (req, res) => {
   try {
-    const cuidadorEmail = resolverEmail(req, '');
     const db = getDB();
-    let pacientes = [];
-
-    if (cuidadorEmail) {
-      pacientes = await db
-        .collection('pacientes')
-        .find({ cuidador_email: cuidadorEmail })
-        .sort({ updated_at: -1, created_at: -1 })
-        .toArray();
-    }
-    if (pacientes.length === 0) {
-      pacientes = await db
-        .collection('pacientes')
-        .find({})
-        .sort({ updated_at: -1, created_at: -1 })
-        .toArray();
-    }
+    const pacientes = await db
+      .collection('pacientes')
+      .find({})
+      .sort({ updated_at: -1, created_at: -1 })
+      .toArray();
 
     const normalizados = pacientes.map((p) => {
       const id = String(p.id || p._id || '');
@@ -542,22 +532,11 @@ app.put('/api/pacientes/contacto-principal', async (req, res) => {
       return res.status(422).json({ mensaje: 'El teléfono del contacto principal es obligatorio.' });
     }
 
-    const cuidadorEmail = resolverEmail(req, '');
     const db = getDB();
-
-    let paciente = null;
-    if (cuidadorEmail) {
-      paciente = await db.collection('pacientes').findOne(
-        { cuidador_email: cuidadorEmail },
-        { sort: { updated_at: -1, created_at: -1 } }
-      );
-    }
-    if (!paciente) {
-      paciente = await db.collection('pacientes').findOne(
-        {},
-        { sort: { updated_at: -1, created_at: -1 } }
-      );
-    }
+    const paciente = await db.collection('pacientes').findOne(
+      {},
+      { sort: { updated_at: -1, created_at: -1 } }
+    );
 
     if (!paciente) {
       return res.status(404).json({ mensaje: 'No se encontró perfil de paciente.' });
@@ -580,7 +559,6 @@ app.put('/api/pacientes/contacto-principal', async (req, res) => {
 app.put('/api/pacientes/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const cuidadorEmail = resolverEmail(req);
     const body = req.body || {};
 
     const errorValidacion = validarDatosPaciente(body);
@@ -611,10 +589,7 @@ app.put('/api/pacientes/:id', async (req, res) => {
     };
 
     const db = getDB();
-    const filtro = {
-      ...filtroIdMongo(id),
-      cuidador_email: cuidadorEmail
-    };
+    const filtro = filtroIdMongo(id);
 
     await db.collection('pacientes').updateOne(filtro, { $set: updates });
     const pacienteActualizado = await db.collection('pacientes').findOne(filtro);
@@ -713,7 +688,7 @@ app.get('/api/historial-medico', async (req, res) => {
     const db = getDB();
     let userDb = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
     if (!userDb || !userDb.historial_medico) {
-      userDb = await db.collection('usuarios').findOne({});
+      userDb = await db.collection('usuarios').findOne({ historial_medico: { $exists: true, $ne: [] } });
     }
     historialCifrado = userDb?.historial_medico || [];
   } catch (_) {
@@ -762,7 +737,8 @@ app.post('/api/historial-medico', async (req, res) => {
     if (!userDb) {
       await db.collection('usuarios').insertOne({
         email,
-        nombre: 'Usuario Admin',
+        nombre: 'Usuario Pulso',
+        rol: 'cuidador',
         historial_medico: [nuevoRegistro]
       });
     } else {
@@ -802,10 +778,7 @@ app.get('/api/mediciones', async (req, res) => {
       });
     } catch (_) {}
 
-    const email = req.headers['x-user-email'] || req.query.user_email;
-    const filtro = email ? { user_email: String(email).trim().toLowerCase() } : {};
-
-    const docs = await db.collection('mediciones').find(filtro).toArray();
+    const docs = await db.collection('mediciones').find({}).toArray();
     const mediciones = docs.map((item) => {
       const id = String(item._id || item.id || '');
       return { ...item, id, _id: id };
@@ -858,13 +831,8 @@ app.post('/api/mediciones', async (req, res) => {
 app.delete('/api/mediciones/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const email = req.headers['x-user-email'] || req.query.user_email;
-
-    const filtro = filtroIdMongo(id);
-    if (email) filtro.user_email = String(email).trim().toLowerCase();
-
     const db = getDB();
-    const result = await db.collection('mediciones').deleteOne(filtro);
+    const result = await db.collection('mediciones').deleteOne(filtroIdMongo(id));
 
     return res.status(200).json({
       status: 'success',
@@ -885,12 +853,10 @@ app.delete('/api/mediciones/:id', async (req, res) => {
 
 app.get('/api/eventos', async (req, res) => {
   try {
-    const email = req.headers['x-user-email'] ? resolverEmail(req) : null;
     const db = getDB();
     await sincronizarTodasLasNotificaciones(db);
 
-    const filtro = email ? { usuario_id: email } : {};
-    const docs = await db.collection('eventos').find(filtro).sort({ fecha_cita: 1, hora_cita: 1 }).toArray();
+    const docs = await db.collection('eventos').find({}).sort({ fecha_cita: 1, hora_cita: 1 }).toArray();
     const eventos = docs.map((item) => {
       const id = String(item._id || item.id || '');
       return { ...item, id, _id: id };
@@ -987,12 +953,10 @@ async function sincronizarTodasLasNotificaciones(db) {
     for (const med of medicamentos) {
       const diasNorm = normalizarDias(med.dias);
 
-      // Si tiene días definidos (ej. ['sábado']) y hoy NO es ese día, saltar por completo
       if (diasNorm.length > 0 && !diasNorm.includes('todos') && !diasNorm.includes('diario')) {
         if (!diasNorm.includes(diaHoy)) continue;
       }
 
-      // Validar rango fecha_inicio y fecha_fin si existen
       const fechaInicio = med.fecha_inicio ? String(med.fecha_inicio).slice(0, 10) : null;
       const fechaFin = med.fecha_fin ? String(med.fecha_fin).slice(0, 10) : null;
       if (fechaInicio && hoyStr < fechaInicio) continue;
@@ -1018,7 +982,6 @@ async function sincronizarTodasLasNotificaciones(db) {
         const horaStr = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
         const dif = minutosAhora - (h * 60 + m);
 
-        // Si esta dosis ya fue marcada como tomada hoy (en doc o en colección tomas_medicamentos), omitir
         if (tomadasEnDoc.includes(horaStr)) continue;
 
         const yaTomado = await db.collection('tomas_medicamentos').findOne({
@@ -1067,7 +1030,6 @@ async function sincronizarTodasLasNotificaciones(db) {
       const difMinutosRestantes = Math.floor((fechaHoraCita.getTime() - ahora.getTime()) / 60000);
       const evId = String(ev.id || ev._id || '');
 
-      // 1) Aviso exacto 24 horas antes (1440 minutos antes)
       if (difMinutosRestantes <= 1440 && difMinutosRestantes >= 1439) {
         const keyUnica = `cita_24h_${evId}_${fechaCita}_${horaCitaStr}`;
         const yaExiste = await db.collection('notificaciones').findOne({ recordatorio_key: keyUnica });
@@ -1088,7 +1050,6 @@ async function sincronizarTodasLasNotificaciones(db) {
         }
       }
 
-      // 2) Aviso a la hora exacta el día de la cita
       if (difMinutosRestantes <= 0 && difMinutosRestantes >= -1) {
         const keyUnica = `cita_hoy_${evId}_${fechaCita}_${horaCitaStr}`;
         const yaExiste = await db.collection('notificaciones').findOne({ recordatorio_key: keyUnica });
@@ -1156,7 +1117,6 @@ app.post('/api/notificaciones', async (req, res) => {
     const tituloStr = String(titulo).trim();
     const mensajeStr = mensaje ? String(mensaje).trim() : '';
 
-    // 1. Evitar duplicados de alerta de hora de medicamento (Servidor vs Móvil)
     const matchHora = tituloStr.match(/(?:tomar|medicamento:?)\s+(.+?)(?:!|$)/i);
     if (matchHora && !/tomado/i.test(tituloStr)) {
       const nombreMed = matchHora[1].trim();
@@ -1171,7 +1131,6 @@ app.post('/api/notificaciones', async (req, res) => {
       }
     }
 
-    // 2. Evitar duplicados de confirmación "Medicamento Tomado" y sincronizar persistencia
     if (/medicamento tomado/i.test(tituloStr)) {
       const matchNombre =
         mensajeStr.match(/marc[oó]\s+(.+?)\s*\(/i) ||
@@ -1321,7 +1280,7 @@ app.get('/api/contactos', async (req, res) => {
     const db = getDB();
     let userDb = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
     if (!userDb || !userDb.contactos_emergencia) {
-      userDb = await db.collection('usuarios').findOne({});
+      userDb = await db.collection('usuarios').findOne({ contactos_emergencia: { $exists: true, $ne: [] } });
     }
     contactos = userDb?.contactos_emergencia || [];
   } catch (_) {
@@ -1711,6 +1670,7 @@ app.delete('/api/medicamentos/:id', async (req, res) => {
     });
   }
 });
+
 // ==========================================
 // 10. CHAT MÉDICO EN VIVO
 // ==========================================
@@ -1797,16 +1757,15 @@ app.post('/api/chat/enviar', async (req, res) => {
 });
 
 // ==========================================
-// 11. ARCHIVOS MÉDICOS (CRUD)
+// 11. ARCHIVOS MÉDICOS (ACCESO ABIERTO A CUALQUIER CUENTA)
 // ==========================================
 
 app.get('/api/archivos', async (req, res) => {
   try {
-    const email = resolverEmail(req);
     const db = getDB();
     const docs = await db
       .collection('archivos_medicos')
-      .find({ user_email: email })
+      .find({})
       .sort({ created_at: -1 })
       .toArray();
 
@@ -1860,15 +1819,9 @@ app.post('/api/archivos', async (req, res) => {
 app.delete('/api/archivos/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const email = resolverEmail(req);
     const db = getDB();
 
-    const filtro = {
-      ...filtroIdMongo(id),
-      user_email: email
-    };
-
-    await db.collection('archivos_medicos').deleteOne(filtro);
+    await db.collection('archivos_medicos').deleteOne(filtroIdMongo(id));
     return res.json({ mensaje: 'Archivo médico eliminado exitosamente' });
   } catch (error) {
     return res.status(500).json({ mensaje: 'Error al eliminar archivo médico', error: error.message });
