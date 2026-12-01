@@ -208,22 +208,13 @@ app.post('/api/iniciar-sesion', async (req, res) => {
 app.get('/api/usuario', async (req, res) => {
   try {
     const email = resolverEmail(req, '');
+    if (!email) return res.json(null);
+
     const db = getDB();
-    let usuario = null;
-
-    if (email) {
-      usuario = await db.collection('usuarios').findOne(
-        { $or: [{ email }, { correo: email }] },
-        { projection: { password: 0, contrasena: 0 } }
-      );
-    }
-
-    if (!usuario) {
-      usuario = await db.collection('usuarios').findOne(
-        {},
-        { projection: { password: 0, contrasena: 0 } }
-      );
-    }
+    const usuario = await db.collection('usuarios').findOne(
+      { $or: [{ email }, { correo: email }] },
+      { projection: { password: 0, contrasena: 0 } }
+    );
 
     if (!usuario) return res.json(null);
 
@@ -421,7 +412,7 @@ app.delete('/api/usuarios/:id', async (req, res) => {
 });
 
 // ==========================================
-// 2.5 PERFILES DE PACIENTES (ACCESO ABIERTO A CUALQUIER CUENTA)
+// 2.5 PERFILES DE PACIENTES (AISLADOS POR CUENTA)
 // ==========================================
 
 app.post('/api/pacientes', async (req, res) => {
@@ -473,10 +464,13 @@ app.post('/api/pacientes', async (req, res) => {
 
 app.get('/api/pacientes', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const db = getDB();
+    const filtro = email ? { cuidador_email: email } : {};
+
     const pacientes = await db
       .collection('pacientes')
-      .find({})
+      .find(filtro)
       .sort({ updated_at: -1, created_at: -1 })
       .toArray();
 
@@ -491,17 +485,18 @@ app.get('/api/pacientes', async (req, res) => {
   }
 });
 
-// IMPORTANTE: Esta ruta va ANTES de /api/pacientes/:id
 app.put('/api/pacientes/contacto-principal', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const { nombre, parentesco, telefono } = req.body || {};
     if (!telefono) {
       return res.status(422).json({ mensaje: 'El teléfono del contacto principal es obligatorio.' });
     }
 
     const db = getDB();
+    const filtro = email ? { cuidador_email: email } : {};
     const paciente = await db.collection('pacientes').findOne(
-      {},
+      filtro,
       { sort: { updated_at: -1, created_at: -1 } }
     );
 
@@ -600,15 +595,16 @@ app.get('/api/respaldo/exportar', async (req, res) => {
 
   const nombre = userDb.nombre || userDb.name || 'Usuario Pulso';
   const correo = userDb.email || userDb.correo || email;
+  const filtro = email ? { user_email: email } : {};
 
   let mediciones = [];
   let eventos = [];
   let medicamentos = [];
   try {
     [mediciones, eventos, medicamentos] = await Promise.all([
-      db.collection('mediciones').find({}).toArray(),
-      db.collection('eventos').find({}).toArray(),
-      db.collection('medicamentos').find({}).toArray()
+      db.collection('mediciones').find(filtro).toArray(),
+      db.collection('eventos').find(email ? { usuario_id: email } : {}).toArray(),
+      db.collection('medicamentos').find(filtro).toArray()
     ]);
   } catch (_) {}
 
@@ -664,16 +660,13 @@ app.post('/api/respaldo/importar', async (req, res) => {
 
 app.get('/api/historial-medico', async (req, res) => {
   const email = resolverEmail(req);
+  if (!email) return res.json({ historial: [] });
+
   let historialCifrado = [];
 
   try {
     const db = getDB();
-    let userDb = email
-      ? await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] })
-      : null;
-    if (!userDb || !userDb.historial_medico) {
-      userDb = await db.collection('usuarios').findOne({ historial_medico: { $exists: true, $ne: [] } });
-    }
+    const userDb = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
     historialCifrado = userDb?.historial_medico || [];
   } catch (_) {
     historialCifrado = [];
@@ -718,16 +711,9 @@ app.post('/api/historial-medico', async (req, res) => {
     const db = getDB();
     const userDb = email
       ? await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] })
-      : await db.collection('usuarios').findOne({});
+      : null;
 
-    if (!userDb) {
-      await db.collection('usuarios').insertOne({
-        email: email || 'usuario@pulso.com',
-        nombre: 'Usuario Pulso',
-        rol: 'cuidador',
-        historial_medico: [nuevoRegistro]
-      });
-    } else {
+    if (userDb) {
       let historialActual = userDb.historial_medico || [];
       if (typeof historialActual === 'string') {
         historialActual = JSON.parse(historialActual) || [];
@@ -748,23 +734,16 @@ app.post('/api/historial-medico', async (req, res) => {
 });
 
 // ==========================================
-// 5. MEDICIONES DE SALUD
+// 5. MEDICIONES DE SALUD (FILTRADAS POR CUENTA)
 // ==========================================
 
 app.get('/api/mediciones', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const db = getDB();
+    const filtro = email ? { user_email: email } : {};
 
-    try {
-      await db.collection('mediciones').deleteMany({
-        $or: [
-          { tipo_medicion: { $regex: /paciente|random|test/i } },
-          { valor: { $regex: /paciente/i } }
-        ]
-      });
-    } catch (_) {}
-
-    const docs = await db.collection('mediciones').find({}).toArray();
+    const docs = await db.collection('mediciones').find(filtro).toArray();
     const mediciones = docs.map((item) => {
       const id = String(item._id || item.id || '');
       return { ...item, id, _id: id };
@@ -783,11 +762,11 @@ app.post('/api/mediciones', async (req, res) => {
       return res.status(422).json({ status: 'error', message: 'tipo_medicion, valor y unidad son obligatorios.' });
     }
 
-    const email = req.headers['x-user-email'] || req.body.user_email || null;
+    const email = resolverEmail(req, '');
     const now = ahoraDateTime();
 
     const data = {
-      user_email: email ? String(email).trim().toLowerCase() : null,
+      user_email: email || null,
       tipo_medicion: String(tipo_medicion),
       valor: String(valor),
       unidad: String(unidad),
@@ -839,10 +818,12 @@ app.delete('/api/mediciones/:id', async (req, res) => {
 
 app.get('/api/eventos', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const db = getDB();
     await sincronizarTodasLasNotificaciones(db);
 
-    const docs = await db.collection('eventos').find({}).sort({ fecha_cita: 1, hora_cita: 1 }).toArray();
+    const filtro = email ? { usuario_id: email } : {};
+    const docs = await db.collection('eventos').find(filtro).sort({ fecha_cita: 1, hora_cita: 1 }).toArray();
     const eventos = docs.map((item) => {
       const id = String(item._id || item.id || '');
       return { ...item, id, _id: id };
@@ -934,7 +915,6 @@ async function sincronizarTodasLasNotificaciones(db) {
   try {
     const { ahora, diaHoy, hoyStr, minutosAhora } = obtenerTiempoMexico();
 
-    // A. MEDICAMENTOS: RESPETA DÍAS ESPECÍFICOS, FECHAS Y TOMAS YA COMPLETADAS
     const medicamentos = await db.collection('medicamentos').find({}).toArray();
     for (const med of medicamentos) {
       const diasNorm = normalizarDias(med.dias);
@@ -999,7 +979,6 @@ async function sincronizarTodasLasNotificaciones(db) {
       }
     }
 
-    // B. CITAS MÉDICAS: ÚNICAMENTE 24 HORAS ANTES (1440 MIN) Y A LA HORA DE LA CITA
     const eventos = await db.collection('eventos').find({}).toArray();
     for (const ev of eventos) {
       const fechaCita = ev.fecha_cita || (ev.fecha ? String(ev.fecha).slice(0, 10) : '');
@@ -1063,12 +1042,18 @@ async function sincronizarTodasLasNotificaciones(db) {
 
 app.get('/api/notificaciones', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const db = getDB();
     await sincronizarTodasLasNotificaciones(db);
 
+    const filtro = {
+      eliminada: { $ne: true },
+      ...(email ? { $or: [{ user_email: email }, { user_email: '' }, { user_email: { $exists: false } }] } : {})
+    };
+
     const docs = await db
       .collection('notificaciones')
-      .find({ eliminada: { $ne: true } })
+      .find(filtro)
       .sort({ fecha: -1, _id: -1 })
       .limit(50)
       .toArray();
@@ -1093,6 +1078,7 @@ app.get('/api/notificaciones', async (req, res) => {
 
 app.post('/api/notificaciones', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const { titulo, mensaje, tipo, modulo, recordatorio_key, ubicacion } = req.body || {};
     if (!titulo) {
       return res.status(422).json({ mensaje: 'El título es obligatorio.' });
@@ -1102,83 +1088,6 @@ app.post('/api/notificaciones', async (req, res) => {
     const hoyStr = fechaHoyMexico();
     const tituloStr = String(titulo).trim();
     const mensajeStr = mensaje ? String(mensaje).trim() : '';
-
-    const matchHora = tituloStr.match(/(?:tomar|medicamento:?)\s+(.+?)(?:!|$)/i);
-    if (matchHora && !/tomado/i.test(tituloStr)) {
-      const nombreMed = matchHora[1].trim();
-      const yaExisteHora = await db.collection('notificaciones').findOne({
-        modulo: 'medicamentos',
-        titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') },
-        fecha: { $gte: `${hoyStr}T00:00:00` }
-      });
-      if (yaExisteHora) {
-        const idEx = String(yaExisteHora.id || yaExisteHora._id || '');
-        return res.json({ ...yaExisteHora, id: idEx, _id: idEx });
-      }
-    }
-
-    if (/medicamento tomado/i.test(tituloStr)) {
-      const matchNombre =
-        mensajeStr.match(/marc[oó]\s+(.+?)\s*\(/i) ||
-        tituloStr.match(/tomado:\s*(.+)$/i);
-
-      if (matchNombre) {
-        const nombreMed = matchNombre[1].trim();
-        const med = await db.collection('medicamentos').findOne({
-          nombre: { $regex: new RegExp(`^${nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }
-        });
-
-        if (med) {
-          const medId = String(med._id || med.id || '');
-          const horaObj = Array.isArray(med.horas) && med.horas.length > 0 ? med.horas[0] : '08:00';
-          const keyToma = `toma_${medId}_${hoyStr}_${horaObj}`;
-
-          await db.collection('tomas_medicamentos').updateOne(
-            { medicamento_id: medId, fecha: hoyStr, hora: horaObj },
-            {
-              $set: {
-                medicamento_id: medId,
-                nombre_medicamento: med.nombre,
-                fecha: hoyStr,
-                hora: horaObj,
-                tomado: true,
-                origen: 'App Móvil',
-                updated_at: new Date().toISOString()
-              }
-            },
-            { upsert: true }
-          );
-
-          const historial = med.tomas_historial && typeof med.tomas_historial === 'object' ? { ...med.tomas_historial } : {};
-          const setDia = new Set(Array.isArray(historial[hoyStr]) ? historial[hoyStr] : []);
-          setDia.add(horaObj);
-          historial[hoyStr] = [...setDia];
-
-          await db.collection('medicamentos').updateMany(filtroIdMongo(medId), {
-            $set: { tomas_historial: historial, horas_tomadas_hoy: historial[hoyStr] }
-          });
-
-          const yaExisteTomaNotif = await db.collection('notificaciones').findOne({
-            $or: [
-              { recordatorio_key: keyToma },
-              {
-                titulo: { $regex: /medicamento tomado/i },
-                $or: [
-                  { titulo: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } },
-                  { mensaje: { $regex: new RegExp(nombreMed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') } }
-                ],
-                fecha: { $gte: `${hoyStr}T00:00:00` }
-              }
-            ]
-          });
-
-          if (yaExisteTomaNotif) {
-            const idEx = String(yaExisteTomaNotif.id || yaExisteTomaNotif._id || '');
-            return res.json({ ...yaExisteTomaNotif, id: idEx, _id: idEx });
-          }
-        }
-      }
-    }
 
     if (recordatorio_key) {
       const existente = await db.collection('notificaciones').findOne({ recordatorio_key });
@@ -1190,8 +1099,9 @@ app.post('/api/notificaciones', async (req, res) => {
 
     const nueva = {
       id: crypto.randomBytes(8).toString('hex'),
-      recordatorio_key: recordatorio_key || '',
+      recordatorio_key: recordatorio_key || `manual_${hoyStr}_${Date.now()}`,
       modulo: modulo || 'general',
+      user_email: email || '',
       titulo: tituloStr,
       mensaje: mensajeStr,
       ubicacion: ubicacion ? String(ubicacion) : '',
@@ -1255,21 +1165,18 @@ app.delete('/api/notificaciones/:id', async (req, res) => {
 });
 
 // ==========================================
-// 8. CONTACTOS DE EMERGENCIA (CRUD SIN MOCKS)
+// 8. CONTACTOS DE EMERGENCIA (SIN MOCKS)
 // ==========================================
 
 app.get('/api/contactos', async (req, res) => {
   const email = resolverEmail(req);
+  if (!email) return res.json([]);
+
   let contactos = [];
 
   try {
     const db = getDB();
-    let userDb = email
-      ? await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] })
-      : null;
-    if (!userDb || !userDb.contactos_emergencia) {
-      userDb = await db.collection('usuarios').findOne({ contactos_emergencia: { $exists: true, $ne: [] } });
-    }
+    const userDb = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
     contactos = userDb?.contactos_emergencia || [];
   } catch (_) {
     contactos = [];
@@ -1304,7 +1211,7 @@ app.post('/api/contactos', async (req, res) => {
     const db = getDB();
     const userDb = email
       ? await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] })
-      : await db.collection('usuarios').findOne({});
+      : null;
     if (userDb) {
       const actuales = Array.isArray(userDb.contactos_emergencia) ? userDb.contactos_emergencia : [];
       actuales.push(nuevoContacto);
@@ -1334,7 +1241,7 @@ app.put('/api/contactos/:id', async (req, res) => {
     const db = getDB();
     const userDb = email
       ? await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] })
-      : await db.collection('usuarios').findOne({ contactos_emergencia: { $exists: true } });
+      : null;
     if (userDb && Array.isArray(userDb.contactos_emergencia)) {
       const actualizados = userDb.contactos_emergencia.map((c) => {
         if (String(c.id || '') === id || String(c._id || '') === id) {
@@ -1360,7 +1267,7 @@ app.delete('/api/contactos/:id', async (req, res) => {
     const db = getDB();
     const userDb = email
       ? await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] })
-      : await db.collection('usuarios').findOne({ contactos_emergencia: { $exists: true } });
+      : null;
     if (userDb && Array.isArray(userDb.contactos_emergencia)) {
       const filtrados = userDb.contactos_emergencia.filter(
         (c) => String(c.id || '') !== id && String(c._id || '') !== id
@@ -1376,16 +1283,18 @@ app.delete('/api/contactos/:id', async (req, res) => {
 });
 
 // ==========================================
-// 9. MEDICAMENTOS (CRUD + PERSISTENCIA REAL WEB/MÓVIL)
+// 9. MEDICAMENTOS (FILTRADOS POR CUENTA + HISTORIAL REAL)
 // ==========================================
 
 app.get('/api/medicamentos', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const db = getDB();
     const hoyStr = fechaHoyMexico();
+    const filtro = email ? { user_email: email } : {};
 
     const [docs, todasLasTomas] = await Promise.all([
-      db.collection('medicamentos').find({}).toArray(),
+      db.collection('medicamentos').find(filtro).toArray(),
       db.collection('tomas_medicamentos').find({ tomado: true }).toArray()
     ]);
 
@@ -1450,7 +1359,7 @@ app.post('/api/medicamentos', async (req, res) => {
       return res.status(422).json({ status: 'error', message: 'nombre, dosis y horas (array) son obligatorios.' });
     }
 
-    const email = req.headers['x-user-email'] || req.body.user_email || null;
+    const email = resolverEmail(req, '');
     const now = ahoraDateTime();
     const hoyStr = fechaHoyMexico();
     const horasLimpias = formatearHoras(horas);
@@ -1459,7 +1368,7 @@ app.post('/api/medicamentos', async (req, res) => {
       : ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'];
 
     const data = {
-      user_email: email ? String(email).trim().toLowerCase() : null,
+      user_email: email || null,
       nombre: String(nombre),
       dosis: String(dosis),
       unidad: unidad || 'tableta(s)',
@@ -1560,6 +1469,7 @@ app.post('/api/medicamentos/:id/tomar', async (req, res) => {
           id: crypto.randomBytes(8).toString('hex'),
           recordatorio_key: keyToma,
           modulo: 'medicamentos',
+          user_email: med.user_email || '',
           titulo: `Medicamento tomado: ${med.nombre}`,
           mensaje: `Se registró la toma de ${med.dosis} ${med.unidad || ''} (${horaObjetivo} hrs) desde ${origen}.`,
           tipo: 'recordatorio',
@@ -1747,15 +1657,18 @@ app.post('/api/chat/enviar', async (req, res) => {
 });
 
 // ==========================================
-// 11. ARCHIVOS MÉDICOS (ACCESO ABIERTO A CUALQUIER CUENTA)
+// 11. ARCHIVOS MÉDICOS (FILTRADOS POR CUENTA)
 // ==========================================
 
 app.get('/api/archivos', async (req, res) => {
   try {
+    const email = resolverEmail(req);
     const db = getDB();
+    const filtro = email ? { user_email: email } : {};
+
     const docs = await db
       .collection('archivos_medicos')
-      .find({})
+      .find(filtro)
       .sort({ created_at: -1 })
       .toArray();
 
