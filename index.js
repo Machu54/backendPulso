@@ -1732,6 +1732,56 @@ app.delete('/api/archivos/:id', async (req, res) => {
 });
 
 // ==========================================
+// 2.6 RESUMEN DE CUENTA PARA CONFIGURACIÓN DE PERFIL
+// ==========================================
+
+app.get('/api/perfil/resumen', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const db = getDB();
+
+    const usuario = email
+      ? await db.collection('usuarios').findOne(
+          { $or: [{ email }, { correo: email }] },
+          { projection: { password: 0, contrasena: 0 } }
+        )
+      : null;
+
+    const [pacientes, eventos, medicamentos, mediciones] = await Promise.all([
+      db.collection('pacientes').countDocuments(email ? { cuidador_email: email } : {}),
+      db.collection('eventos').countDocuments(email ? { usuario_id: email } : {}),
+      db.collection('medicamentos').countDocuments(email ? { user_email: email } : {}),
+      db.collection('mediciones').countDocuments(email ? { user_email: email } : {})
+    ]);
+
+    const contactos = Array.isArray(usuario?.contactos_emergencia)
+      ? usuario.contactos_emergencia.length
+      : 0;
+
+    return res.json({
+      usuario: usuario
+        ? {
+            ...usuario,
+            id: String(usuario.id || usuario._id || email),
+            rol: usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador'
+          }
+        : null,
+      metricas: {
+        pacientes,
+        contactos,
+        medicamentos,
+        eventos,
+        mediciones
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al obtener resumen de cuenta', error: error.message });
+  }
+});
+
+
+
+// ==========================================
 // RUTA BASE E INICIO DEL SERVIDOR
 // ==========================================
 
