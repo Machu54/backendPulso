@@ -2179,6 +2179,27 @@ app.post('/api/smartwatch/medicamentos/:id/tomar', async (req, res) => {
     return res.status(500).json({ status: 'error', mensaje: error.message });
   }
 });
+
+// LISTAR RELOJES VINCULADOS DE LA CUENTA
+app.get('/api/smartwatch/dispositivos', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    if (!email) return res.json([]);
+
+    const db = getDB();
+    const registros = await db
+      .collection('vinculacion_reloj')
+      .find({ user_email: email, vinculado: true })
+      .toArray();
+
+    return res.json(registros);
+  } catch (error) {
+    return res.status(500).json({ status: 'error', mensaje: error.message });
+  }
+});
+
+
+
 // ==========================================
 // RUTA BASE E INICIO DEL SERVIDOR
 // ==========================================
