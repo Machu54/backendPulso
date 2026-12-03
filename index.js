@@ -1779,11 +1779,6 @@ app.get('/api/perfil/resumen', async (req, res) => {
   }
 });
 
-
-
-
-
-
 // ==========================================
 // 12. APIS EXCLUSIVAS PARA SMARTWATCH (WEAR OS)
 // ==========================================
@@ -2180,7 +2175,7 @@ app.post('/api/smartwatch/medicamentos/:id/tomar', async (req, res) => {
   }
 });
 
-// LISTAR RELOJES VINCULADOS DE LA CUENTA
+// F. LISTAR RELOJES VINCULADOS DE LA CUENTA
 app.get('/api/smartwatch/dispositivos', async (req, res) => {
   try {
     const email = resolverEmail(req);
@@ -2198,63 +2193,65 @@ app.get('/api/smartwatch/dispositivos', async (req, res) => {
   }
 });
 
-// Eliminar dispositivo vinculado por ID de MongoDB
-router.delete('/dispositivos/:id', verificarUsuario, async (req, res) => {
+// G. ELIMINAR DISPOSITIVO VINCULADO POR ID
+app.delete('/api/smartwatch/dispositivos/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const emailUsuario = req.userEmail || req.headers['x-user-email'];
+    const email = resolverEmail(req);
+    const db = getDB();
 
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      return res.status(400).json({ mensaje: 'ID de dispositivo no válido.' });
-    }
+    const filtro = {
+      ...filtroIdMongo(id),
+      ...(email ? { user_email: email } : {})
+    };
 
-    const eliminado = await Dispositivo.findOneAndDelete({
-      _id: id,
-      ...(emailUsuario ? { usuario_email: emailUsuario } : {})
-    });
+    const resultado = await db.collection('vinculacion_reloj').deleteOne(filtro);
 
-    if (!eliminado) {
+    if (resultado.deletedCount === 0) {
       return res.status(404).json({ mensaje: 'Dispositivo no encontrado.' });
     }
 
     return res.json({
+      status: 'success',
       ok: true,
       mensaje: 'Dispositivo eliminado correctamente.',
       id
     });
   } catch (error) {
     console.error('Error al eliminar dispositivo:', error);
-    return res.status(500).json({ mensaje: 'Error interno al eliminar el dispositivo.' });
+    return res.status(500).json({ status: 'error', mensaje: error.message });
   }
 });
 
-// Desvincular por ID o por modelo_reloj (respaldo compatible con el frontend Vue)
-router.post('/desvincular', verificarUsuario, async (req, res) => {
+// H. DESVINCULAR DISPOSITIVO POR ID O POR MODELO_RELOJ
+app.post('/api/smartwatch/desvincular', async (req, res) => {
   try {
-    const { id, modelo_reloj } = req.body;
-    const emailUsuario = req.userEmail || req.headers['x-user-email'];
+    const { id, modelo_reloj } = req.body || {};
+    const email = resolverEmail(req);
+    const db = getDB();
 
     const filtro = {};
-    if (emailUsuario) filtro.usuario_email = emailUsuario;
+    if (email) filtro.user_email = email;
 
-    if (id && mongoose.Types.ObjectId.isValid(id)) {
-      filtro._id = id;
+    if (id) {
+      Object.assign(filtro, filtroIdMongo(id));
     } else if (modelo_reloj) {
-      filtro.modelo_reloj = modelo_reloj;
+      filtro.modelo_reloj = String(modelo_reloj);
     } else {
       return res.status(400).json({ mensaje: 'Debes indicar el id o modelo_reloj.' });
     }
 
-    const resultado = await Dispositivo.deleteMany(filtro);
+    const resultado = await db.collection('vinculacion_reloj').deleteMany(filtro);
 
     return res.json({
+      status: 'success',
       ok: true,
       mensaje: 'Dispositivo desvinculado correctamente.',
       eliminados: resultado.deletedCount
     });
   } catch (error) {
     console.error('Error al desvincular dispositivo:', error);
-    return res.status(500).json({ mensaje: 'Error interno al desvincular el dispositivo.' });
+    return res.status(500).json({ status: 'error', mensaje: error.message });
   }
 });
 
