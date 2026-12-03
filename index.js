@@ -2198,7 +2198,65 @@ app.get('/api/smartwatch/dispositivos', async (req, res) => {
   }
 });
 
+// Eliminar dispositivo vinculado por ID de MongoDB
+router.delete('/dispositivos/:id', verificarUsuario, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const emailUsuario = req.userEmail || req.headers['x-user-email'];
 
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ mensaje: 'ID de dispositivo no válido.' });
+    }
+
+    const eliminado = await Dispositivo.findOneAndDelete({
+      _id: id,
+      ...(emailUsuario ? { usuario_email: emailUsuario } : {})
+    });
+
+    if (!eliminado) {
+      return res.status(404).json({ mensaje: 'Dispositivo no encontrado.' });
+    }
+
+    return res.json({
+      ok: true,
+      mensaje: 'Dispositivo eliminado correctamente.',
+      id
+    });
+  } catch (error) {
+    console.error('Error al eliminar dispositivo:', error);
+    return res.status(500).json({ mensaje: 'Error interno al eliminar el dispositivo.' });
+  }
+});
+
+// Desvincular por ID o por modelo_reloj (respaldo compatible con el frontend Vue)
+router.post('/desvincular', verificarUsuario, async (req, res) => {
+  try {
+    const { id, modelo_reloj } = req.body;
+    const emailUsuario = req.userEmail || req.headers['x-user-email'];
+
+    const filtro = {};
+    if (emailUsuario) filtro.usuario_email = emailUsuario;
+
+    if (id && mongoose.Types.ObjectId.isValid(id)) {
+      filtro._id = id;
+    } else if (modelo_reloj) {
+      filtro.modelo_reloj = modelo_reloj;
+    } else {
+      return res.status(400).json({ mensaje: 'Debes indicar el id o modelo_reloj.' });
+    }
+
+    const resultado = await Dispositivo.deleteMany(filtro);
+
+    return res.json({
+      ok: true,
+      mensaje: 'Dispositivo desvinculado correctamente.',
+      eliminados: resultado.deletedCount
+    });
+  } catch (error) {
+    console.error('Error al desvincular dispositivo:', error);
+    return res.status(500).json({ mensaje: 'Error interno al desvincular el dispositivo.' });
+  }
+});
 
 // ==========================================
 // RUTA BASE E INICIO DEL SERVIDOR
