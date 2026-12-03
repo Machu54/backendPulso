@@ -1817,7 +1817,7 @@ app.post('/api/smartwatch/generar-codigo', async (req, res) => {
 
 app.post('/api/smartwatch/vincular', async (req, res) => {
   try {
-    const { codigo, modelo_reloj = 'Wear OS Smartwatch' } = req.body || {};
+    const { codigo, modelo_reloj = 'Galaxy Watch Wear OS' } = req.body || {};
     if (!codigo) {
       return res.status(422).json({ status: 'error', mensaje: 'Ingresa el código de 6 dígitos.' });
     }
@@ -1864,14 +1864,14 @@ app.post('/api/smartwatch/vincular', async (req, res) => {
 app.post('/api/smartwatch/telemetria', async (req, res) => {
   try {
     const email = resolverEmail(req);
-    const {
-      bpm,
-      spo2,
-      temperatura,
-      pasos,
-      bateria,
-      modelo_reloj = 'Wear OS'
-    } = req.body || {};
+    const body = req.body || {};
+
+    const bpm = body.bpm ?? body.heart_rate ?? body.frecuencia_cardiaca;
+    const spo2 = body.spo2 ?? body.oxygen ?? body.oxigeno;
+    const temperatura = body.temperatura ?? body.temp;
+    const pasos = body.pasos ?? body.steps;
+    const bateria = body.bateria ?? body.battery;
+    const modelo_reloj = body.modelo_reloj || 'Galaxy Watch Wear OS';
 
     if (!email) {
       return res.status(422).json({ status: 'error', mensaje: 'Falta x-user-email del paciente/cuidador.' });
@@ -1881,13 +1881,28 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
     const now = ahoraDateTime();
     const lecturasInsertadas = [];
 
+    // Mantener activo el vínculo del reloj en cada sincronización
+    await db.collection('vinculacion_reloj').updateOne(
+      { user_email: email },
+      {
+        $set: {
+          user_email: email,
+          vinculado: true,
+          modelo_reloj: String(modelo_reloj),
+          ultima_conexion: new Date().toISOString(),
+          ...(bateria !== undefined && bateria !== null ? { bateria: Number(bateria) } : {})
+        }
+      },
+      { upsert: true }
+    );
+
     if (bpm !== undefined && bpm !== null && Number(bpm) > 0) {
       lecturasInsertadas.push({
         user_email: email,
         tipo_medicion: 'Frecuencia cardíaca',
         valor: String(bpm),
         unidad: 'bpm',
-        origen: modelo_reloj,
+        origen: String(modelo_reloj),
         notas: 'Lectura automática smartwatch',
         fecha_hora: now,
         created_at: now,
@@ -1901,7 +1916,7 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
         tipo_medicion: 'Oxígeno en sangre',
         valor: String(spo2),
         unidad: '%',
-        origen: modelo_reloj,
+        origen: String(modelo_reloj),
         notas: 'Lectura automática smartwatch',
         fecha_hora: now,
         created_at: now,
@@ -1913,9 +1928,9 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
       lecturasInsertadas.push({
         user_email: email,
         tipo_medicion: 'Temperatura',
-        valor: String(temperatura),
+        valor: Number(temperatura).toFixed(1),
         unidad: '°C',
-        origen: modelo_reloj,
+        origen: String(modelo_reloj),
         notas: 'Lectura smartwatch',
         fecha_hora: now,
         created_at: now,
@@ -1923,13 +1938,13 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
       });
     }
 
-    if (pasos !== undefined && pasos !== null) {
+    if (pasos !== undefined && pasos !== null && Number(pasos) >= 0) {
       lecturasInsertadas.push({
         user_email: email,
         tipo_medicion: 'Pasos diarios',
         valor: String(pasos),
         unidad: 'pasos',
-        origen: modelo_reloj,
+        origen: String(modelo_reloj),
         notas: 'Conteo diario smartwatch',
         fecha_hora: now,
         created_at: now,
@@ -1937,13 +1952,13 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
       });
     }
 
-    if (bateria !== undefined && bateria !== null) {
+    if (bateria !== undefined && bateria !== null && Number(bateria) >= 0) {
       lecturasInsertadas.push({
         user_email: email,
         tipo_medicion: 'Batería smartwatch',
         valor: String(bateria),
         unidad: '%',
-        origen: modelo_reloj,
+        origen: String(modelo_reloj),
         notas: 'Estado de batería del reloj',
         fecha_hora: now,
         created_at: now,
@@ -1996,6 +2011,105 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
       status: 'success',
       mensaje: 'Telemetría sincronizada',
       registradas: lecturasInsertadas.length
+    });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', mensaje: error.message });
+  }
+});
+
+// B.2 CONSULTAR HISTORIAL DE TEMPERATURA DEL SMARTWATCH
+app.get('/api/smartwatch/temperatura', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const db = getDB();
+    const filtro = {
+      tipo_medicion: 'Temperatura',
+      ...(email ? { user_email: email } : {})
+    };
+
+    const docs = await db
+      .collection('mediciones')
+      .find(filtro)
+      .sort({ fecha_hora: -1, _id: -1 })
+      .limit(30)
+      .toArray();
+
+    return res.json({
+      status: 'success',
+      ultima: docs[0] || null,
+      data: docs
+    });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', mensaje: error.message, data: [] });
+  }
+});
+
+// B.3 REGISTRAR TEMPERATURA INDIVIDUAL DESDE EL SMARTWATCH
+app.post('/api/smartwatch/temperatura', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const {
+      temperatura,
+      valor,
+      modelo_reloj = 'Galaxy Watch Wear OS',
+      notas = 'Lectura de temperatura smartwatch'
+    } = req.body || {};
+
+    if (!email) {
+      return res.status(422).json({ status: 'error', mensaje: 'Falta x-user-email del paciente/cuidador.' });
+    }
+
+    const tempRaw = temperatura !== undefined ? temperatura : valor;
+    const tempNum = Number(tempRaw);
+
+    if (tempRaw === undefined || tempRaw === null || Number.isNaN(tempNum) || tempNum <= 0) {
+      return res.status(422).json({ status: 'error', mensaje: 'Debes enviar una temperatura válida en °C.' });
+    }
+
+    const db = getDB();
+    const now = ahoraDateTime();
+    const valorFormateado = tempNum.toFixed(1);
+
+    const registro = {
+      user_email: email,
+      tipo_medicion: 'Temperatura',
+      valor: valorFormateado,
+      unidad: '°C',
+      origen: String(modelo_reloj),
+      notas: String(notas),
+      fecha_hora: now,
+      created_at: now,
+      updated_at: now
+    };
+
+    const result = await db.collection('mediciones').insertOne(registro);
+
+    // Alerta automática si hay fiebre (>= 38.0 °C) o hipotermia (< 35.0 °C)
+    if (tempNum >= 38.0 || tempNum < 35.0) {
+      await db.collection('notificaciones').insertOne({
+        id: crypto.randomBytes(8).toString('hex'),
+        recordatorio_key: `temp_anomala_${email}_${Date.now()}`,
+        modulo: 'emergencia',
+        user_email: email,
+        titulo: tempNum >= 38.0
+          ? `Alerta de Fiebre: ${valorFormateado} °C`
+          : `Alerta de Hipotermia: ${valorFormateado} °C`,
+        mensaje: `Se registró una temperatura corporal fuera de rango (${valorFormateado} °C) desde el smartwatch.`,
+        tipo: 'alerta',
+        leida: false,
+        eliminada: false,
+        fecha: new Date().toISOString()
+      });
+    }
+
+    return res.status(201).json({
+      status: 'success',
+      mensaje: 'Temperatura registrada correctamente',
+      data: {
+        ...registro,
+        id: String(result.insertedId),
+        _id: String(result.insertedId)
+      }
     });
   } catch (error) {
     return res.status(500).json({ status: 'error', mensaje: error.message });
