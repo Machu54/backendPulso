@@ -1860,7 +1860,7 @@ app.post('/api/smartwatch/vincular', async (req, res) => {
   }
 });
 
-// B. TELEMETRÍA CONTINUA DEL RELOJ (BPM, SPO2, PASOS, BATERÍA)
+// B. TELEMETRÍA CONTINUA DEL RELOJ (BPM, SPO2, TEMPERATURA, PASOS, BATERÍA)
 app.post('/api/smartwatch/telemetria', async (req, res) => {
   try {
     const email = resolverEmail(req);
@@ -1916,7 +1916,7 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
         valor: String(temperatura),
         unidad: '°C',
         origen: modelo_reloj,
-        notas: 'Lectura automática smartwatch',
+        notas: 'Lectura smartwatch',
         fecha_hora: now,
         created_at: now,
         updated_at: now
@@ -1969,6 +1969,27 @@ app.post('/api/smartwatch/telemetria', async (req, res) => {
         eliminada: false,
         fecha: new Date().toISOString()
       });
+    }
+
+    // Alerta automática si temperatura fuera de rango (>= 38.0 °C o < 35.0 °C)
+    if (temperatura !== undefined && temperatura !== null && Number(temperatura) > 0) {
+      const tempNum = Number(temperatura);
+      if (tempNum >= 38.0 || tempNum < 35.0) {
+        await db.collection('notificaciones').insertOne({
+          id: crypto.randomBytes(8).toString('hex'),
+          recordatorio_key: `temp_anomala_${email}_${Date.now()}`,
+          modulo: 'emergencia',
+          user_email: email,
+          titulo: tempNum >= 38.0
+            ? `Alerta de Fiebre: ${tempNum.toFixed(1)} °C`
+            : `Alerta de Hipotermia: ${tempNum.toFixed(1)} °C`,
+          mensaje: `Se registró una temperatura corporal fuera de rango (${tempNum.toFixed(1)} °C) desde el smartwatch.`,
+          tipo: 'alerta',
+          leida: false,
+          eliminada: false,
+          fecha: new Date().toISOString()
+        });
+      }
     }
 
     return res.status(201).json({
@@ -2035,7 +2056,6 @@ app.post('/api/smartwatch/emergencia', async (req, res) => {
 
     await db.collection('notificaciones').insertOne(alertaDoc);
 
-    // Devuelve los contactos de emergencia para que el teléfono envíe WhatsApp automático
     const contactos = Array.isArray(usuario?.contactos_emergencia) ? usuario.contactos_emergencia : [];
     if (paciente?.contacto_emergencia_telefono) {
       contactos.unshift({
