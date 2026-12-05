@@ -797,7 +797,7 @@ app.post('/api/historial-medico', async (req, res) => {
 // 5. MEDICIONES DE SALUD + TELEMETRÍA INTELIGENTE DEL RELOJ
 // ==========================================
 
-// Endpoint para las 4 tarjetas de "Inicio" (siempre al día, sin saturar historial)
+// Endpoint para estado real del reloj (expira automáticamente a los 60 segundos sin ping)
 app.get('/api/dispositivo/estado', async (req, res) => {
   try {
     const email = resolverEmail(req);
@@ -806,7 +806,59 @@ app.get('/api/dispositivo/estado', async (req, res) => {
       email ? { user_email: email } : {},
       { sort: { updated_at: -1 } }
     );
-    return res.status(200).json({ status: 'success', data: estado || null });
+
+    if (!estado) {
+      return res.status(200).json({ status: 'success', data: null });
+    }
+
+    const ultimoPingMs = estado.ultimo_ping_ms ? Number(estado.ultimo_ping_ms) : 0;
+    const segundosSinRespuesta = ultimoPingMs > 0 ? (Date.now() - ultimoPingMs) / 1000 : 9999;
+    const estaConectadoReal = Boolean(estado.conectado_reportado) && segundosSinRespuesta <= 60;
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        ...estado,
+        conectado: estaConectadoReal,
+        segundos_sin_respuesta: Math.round(segundosSinRespuesta)
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// Endpoint exclusivo para que pulsoappmovil reporte estado Bluetooth del Galaxy Watch 6
+app.post('/api/dispositivo/conexion', async (req, res) => {
+  try {
+    const email = resolverEmail(req, '');
+    if (!email) {
+      return res.status(422).json({ status: 'error', message: 'user_email es obligatorio.' });
+    }
+
+    const { conectado = false, dispositivo = 'Galaxy Watch 6', bateria } = req.body || {};
+    const db = getDB();
+    const now = ahoraDateTime();
+
+    const updateSet = {
+      user_email: email,
+      dispositivo: String(dispositivo),
+      conectado_reportado: Boolean(conectado),
+      ultimo_ping_ms: conectado ? Date.now() : 0,
+      updated_at: now
+    };
+
+    if (bateria !== undefined && bateria !== null) {
+      updateSet.bateria = { valor: String(bateria), unidad: '%', fecha_hora: now };
+    }
+
+    await db.collection('estado_dispositivo').updateOne(
+      { user_email: email },
+      { $set: updateSet },
+      { upsert: true }
+    );
+
+    return res.status(200).json({ status: 'success', conectado: Boolean(conectado) });
   } catch (error) {
     return res.status(500).json({ status: 'error', message: error.message });
   }
@@ -853,12 +905,13 @@ app.post('/api/mediciones', async (req, res) => {
     const esReloj = /watch|reloj|bluetooth|wear/i.test(origenStr);
     const valorNum = parseFloat(String(valor).replace(/[^\d.-]/g, ''));
 
-    // 1) Actualizar siempre el estado en vivo para la pantalla "Inicio"
-    if (email) {
+    // 1) Actualizar estado del reloj SOLO si el paquete viene realmente del reloj por Bluetooth
+    if (email && esReloj) {
       const camposVivo = {
         user_email: email,
         dispositivo: dispositivo || 'Galaxy Watch 6',
-        conectado: true,
+        conectado_reportado: true,
+        ultimo_ping_ms: Date.now(),
         updated_at: now
       };
 
@@ -1007,6 +1060,52 @@ app.post('/api/mediciones', async (req, res) => {
     return res.status(500).json({
       status: 'error',
       message: 'Error al guardar la medición: ' + error.message
+    });
+  }
+});
+
+// Borrado masivo del historial del usuario (para limpiar datos de prueba)
+app.delete('/api/mediciones', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const db = getDB();
+    const filtro = email ? { user_email: email } : {};
+
+    const result = await db.collection('mediciones').deleteMany(filtro);
+
+    if (email) {
+      await db.collection('estado_dispositivo').deleteOne({ user_email: email });
+    }
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Historial de mediciones eliminado correctamente',
+      deleted_count: result.deletedCount
+    });
+  } catch (error) {
+    return res.status(500).json({
+      status: 'error',
+      message: 'Error al limpiar el historial: ' + error.message
+    });
+  }
+});
+
+// Borrado individual de una medición específica
+app.delete('/api/mediciones/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const db = getDB();
+    const result = await db.collection('mediciones').deleteOne(filtroIdMongo(id));
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Medición eliminada correctamente',
+      deleted_count: result.deletedCount
+    });
+  } catch (error) {
+    return res.status(500).json({
+      status: 'error',
+      message: 'Error al eliminar la medición: ' + error.message
     });
   }
 });
