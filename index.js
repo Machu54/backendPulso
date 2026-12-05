@@ -37,6 +37,15 @@ function normalizarDias(diasRaw) {
     .filter(Boolean);
 }
 
+function normalizarNombreMedicamento(texto) {
+  return String(texto || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
 async function cifrarPasswordLaravel(passwordPlana) {
   const hash = await bcrypt.hash(String(passwordPlana), 10);
   return hash.replace(/^\$2[ab]\$/, '$2y$');
@@ -56,6 +65,9 @@ async function verificarPassword(passwordPlana, hashGuardado) {
 }
 
 function resolverEmail(req, defaultEmail = '') {
+  if (req.query && req.query.paciente_email) {
+    return String(req.query.paciente_email).trim().toLowerCase();
+  }
   if (req.headers['x-user-email']) {
     return String(req.headers['x-user-email']).trim().toLowerCase();
   }
@@ -581,6 +593,54 @@ app.delete('/api/pacientes/:id', async (req, res) => {
 });
 
 // ==========================================
+// 2.6 RESUMEN DE CUENTA PARA CONFIGURACIÓN DE PERFIL
+// ==========================================
+
+app.get('/api/perfil/resumen', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const db = getDB();
+
+    const usuario = email
+      ? await db.collection('usuarios').findOne(
+          { $or: [{ email }, { correo: email }] },
+          { projection: { password: 0, contrasena: 0 } }
+        )
+      : null;
+
+    const [pacientes, eventos, medicamentos, mediciones] = await Promise.all([
+      db.collection('pacientes').countDocuments(email ? { cuidador_email: email } : {}),
+      db.collection('eventos').countDocuments(email ? { usuario_id: email } : {}),
+      db.collection('medicamentos').countDocuments(email ? { user_email: email } : {}),
+      db.collection('mediciones').countDocuments(email ? { user_email: email } : {})
+    ]);
+
+    const contactos = Array.isArray(usuario?.contactos_emergencia)
+      ? usuario.contactos_emergencia.length
+      : 0;
+
+    return res.json({
+      usuario: usuario
+        ? {
+            ...usuario,
+            id: String(usuario.id || usuario._id || email),
+            rol: usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador'
+          }
+        : null,
+      metricas: {
+        pacientes,
+        contactos,
+        medicamentos,
+        eventos,
+        mediciones
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al obtener resumen de cuenta', error: error.message });
+  }
+});
+
+// ==========================================
 // 3. RESPALDOS LÓGICOS JSON
 // ==========================================
 
@@ -751,13 +811,13 @@ app.get('/api/mediciones', async (req, res) => {
 
     return res.status(200).json({ status: 'success', data: mediciones });
   } catch (error) {
-    return res.status(200).json({ status: 'error', message: error.message, data: [] });
+    return res.status(500).json({ status: 'error', message: error.message, data: [] });
   }
 });
 
 app.post('/api/mediciones', async (req, res) => {
   try {
-    const { tipo_medicion, valor, unidad, notas, fecha_hora } = req.body || {};
+    const { tipo_medicion, valor, unidad, notas, fecha_hora, origen } = req.body || {};
     if (!tipo_medicion || !valor || !unidad) {
       return res.status(422).json({ status: 'error', message: 'tipo_medicion, valor y unidad son obligatorios.' });
     }
@@ -770,6 +830,7 @@ app.post('/api/mediciones', async (req, res) => {
       tipo_medicion: String(tipo_medicion),
       valor: String(valor),
       unidad: String(unidad),
+      origen: origen ? String(origen) : 'Manual / App Móvil',
       notas: notas || 'Sin notas',
       fecha_hora: fecha_hora || now,
       created_at: now,
@@ -1165,7 +1226,7 @@ app.delete('/api/notificaciones/:id', async (req, res) => {
 });
 
 // ==========================================
-// 8. CONTACTOS DE EMERGENCIA (SIN MOCKS)
+// 8. CONTACTOS DE EMERGENCIA
 // ==========================================
 
 app.get('/api/contactos', async (req, res) => {
@@ -1283,7 +1344,7 @@ app.delete('/api/contactos/:id', async (req, res) => {
 });
 
 // ==========================================
-// 9. MEDICAMENTOS (FILTRADOS POR CUENTA + HISTORIAL REAL)
+// 9. MEDICAMENTOS (FILTRADOS POR CUENTA + UNICIDAD + HISTORIAL REAL)
 // ==========================================
 
 app.get('/api/medicamentos', async (req, res) => {
@@ -1348,43 +1409,124 @@ app.get('/api/medicamentos', async (req, res) => {
 
     return res.status(200).json({ status: 'success', data: medicamentos });
   } catch (error) {
-    return res.status(200).json({ status: 'error', message: error.message, data: [] });
+    return res.status(500).json({ status: 'error', message: error.message, data: [] });
+  }
+});
+
+app.get('/api/medicamentos/tomas', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const mes = String(req.query.mes || fechaHoyMexico().slice(0, 7)).trim();
+    const db = getDB();
+
+    const medsFiltro = email ? { user_email: email } : {};
+    const medsUsuario = await db.collection('medicamentos').find(medsFiltro).toArray();
+    const idsPermitidos = new Set(medsUsuario.map((m) => String(m._id || m.id || '')));
+
+    const tomasDocs = await db
+      .collection('tomas_medicamentos')
+      .find({
+        tomado: true,
+        fecha: { $regex: `^${mes.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` }
+      })
+      .toArray();
+
+    const filtradas = tomasDocs
+      .filter((t) => !email || idsPermitidos.has(String(t.medicamento_id || '')))
+      .map((t) => ({
+        medicamento_id: String(t.medicamento_id),
+        fecha: String(t.fecha).slice(0, 10),
+        hora: t.hora ? formatearHoras([t.hora])[0] : '',
+        tomado: true
+      }));
+
+    return res.status(200).json({ status: 'success', mes, data: filtradas });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', message: error.message, data: [] });
+  }
+});
+
+app.get('/api/medicamentos/tomas-hoy', async (req, res) => {
+  try {
+    const db = getDB();
+    const hoyStr = fechaHoyMexico();
+    const tomas = await db.collection('tomas_medicamentos').find({ fecha: hoyStr, tomado: true }).toArray();
+    return res.status(200).json({ status: 'success', fecha: hoyStr, data: tomas });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', message: error.message, data: [] });
   }
 });
 
 app.post('/api/medicamentos', async (req, res) => {
   try {
     const { nombre, dosis, unidad, instrucciones, frecuencia, dias, horas, fecha_inicio, fecha_fin } = req.body || {};
-    if (!nombre || !dosis || !Array.isArray(horas)) {
-      return res.status(422).json({ status: 'error', message: 'nombre, dosis y horas (array) son obligatorios.' });
+
+    if (!nombre || !String(nombre).trim() || !dosis || !String(dosis).trim() || !Array.isArray(horas)) {
+      return res.status(422).json({
+        status: 'error',
+        message: 'nombre, dosis y horas (array) son obligatorios.'
+      });
+    }
+
+    const horasLimpias = [...new Set(formatearHoras(horas).filter(Boolean))].sort();
+    if (horasLimpias.length === 0) {
+      return res.status(422).json({
+        status: 'error',
+        message: 'Debes proporcionar al menos un horario válido (HH:MM).'
+      });
+    }
+
+    const hoyStr = fechaHoyMexico();
+    const fechaInicioFinal = fecha_inicio ? String(fecha_inicio).slice(0, 10) : hoyStr;
+    const fechaFinFinal = fecha_fin ? String(fecha_fin).slice(0, 10) : null;
+
+    if (fechaFinFinal && fechaFinFinal < fechaInicioFinal) {
+      return res.status(422).json({
+        status: 'error',
+        message: 'La fecha de fin no puede ser anterior a la fecha de inicio.'
+      });
     }
 
     const email = resolverEmail(req, '');
+    const db = getDB();
+
+    const nombreNorm = normalizarNombreMedicamento(nombre);
+    const existentes = await db.collection('medicamentos').find(email ? { user_email: email } : {}).toArray();
+    const duplicado = existentes.find((m) => {
+      const vencido = m.fecha_fin && String(m.fecha_fin).slice(0, 10) < hoyStr;
+      if (vencido) return false;
+      return normalizarNombreMedicamento(m.nombre) === nombreNorm;
+    });
+
+    if (duplicado) {
+      return res.status(422).json({
+        status: 'error',
+        message: `Ya existe un tratamiento activo de "${duplicado.nombre}". Edítalo para agregar horarios o ajustar dosis.`
+      });
+    }
+
     const now = ahoraDateTime();
-    const hoyStr = fechaHoyMexico();
-    const horasLimpias = formatearHoras(horas);
     const diasLimpios = Array.isArray(dias) && dias.length > 0
       ? normalizarDias(dias)
       : ['lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado', 'domingo'];
 
     const data = {
       user_email: email || null,
-      nombre: String(nombre),
-      dosis: String(dosis),
-      unidad: unidad || 'tableta(s)',
-      instrucciones: instrucciones || 'Sin indicaciones',
+      nombre: String(nombre).trim(),
+      dosis: String(dosis).trim(),
+      unidad: unidad ? String(unidad).trim() : 'tableta(s)',
+      instrucciones: instrucciones ? String(instrucciones).trim() : 'Sin indicaciones',
       frecuencia: diasLimpios.length >= 7 ? 'Diario' : (frecuencia || 'Personalizado'),
       dias: diasLimpios,
       horas: horasLimpias,
-      fecha_inicio: fecha_inicio ? String(fecha_inicio).slice(0, 10) : hoyStr,
-      fecha_fin: fecha_fin ? String(fecha_fin).slice(0, 10) : null,
+      fecha_inicio: fechaInicioFinal,
+      fecha_fin: fechaFinFinal,
       tomas_historial: {},
       horas_tomadas_hoy: [],
       created_at: now,
       updated_at: now
     };
 
-    const db = getDB();
     const result = await db.collection('medicamentos').insertOne(data);
     const stringId = String(result.insertedId);
 
@@ -1480,7 +1622,7 @@ app.post('/api/medicamentos/:id/tomar', async (req, res) => {
       }
     }
 
-    return res.json({
+    return res.status(200).json({
       status: 'success',
       medicamento_id: medId,
       fecha: fechaObjetivo,
@@ -1494,25 +1636,60 @@ app.post('/api/medicamentos/:id/tomar', async (req, res) => {
   }
 });
 
-app.get('/api/medicamentos/tomas-hoy', async (req, res) => {
-  try {
-    const db = getDB();
-    const hoyStr = fechaHoyMexico();
-    const tomas = await db.collection('tomas_medicamentos').find({ fecha: hoyStr, tomado: true }).toArray();
-    return res.json({ status: 'success', fecha: hoyStr, data: tomas });
-  } catch (error) {
-    return res.json({ status: 'error', data: [] });
-  }
-});
-
 app.put('/api/medicamentos/:id', async (req, res) => {
   try {
     const { id } = req.params;
     const { nombre, dosis, unidad, instrucciones, frecuencia, dias, horas, fecha_inicio, fecha_fin } = req.body || {};
 
+    const db = getDB();
+    const existenteActual = await db.collection('medicamentos').findOne(filtroIdMongo(id));
+    if (!existenteActual) {
+      return res.status(404).json({ status: 'error', message: 'Medicamento no encontrado.' });
+    }
+
+    const hoyStr = fechaHoyMexico();
+    const idActualStr = String(existenteActual._id || existenteActual.id || id);
+
+    if (nombre !== undefined) {
+      if (!String(nombre).trim()) {
+        return res.status(422).json({ status: 'error', message: 'El nombre del medicamento no puede estar vacío.' });
+      }
+      const nombreNorm = normalizarNombreMedicamento(nombre);
+      const emailCuenta = existenteActual.user_email || resolverEmail(req, '');
+      const otrosMeds = await db.collection('medicamentos').find(emailCuenta ? { user_email: emailCuenta } : {}).toArray();
+
+      const duplicado = otrosMeds.find((m) => {
+        if (String(m._id || m.id || '') === idActualStr) return false;
+        const vencido = m.fecha_fin && String(m.fecha_fin).slice(0, 10) < hoyStr;
+        if (vencido) return false;
+        return normalizarNombreMedicamento(m.nombre) === nombreNorm;
+      });
+
+      if (duplicado) {
+        return res.status(422).json({
+          status: 'error',
+          message: `Ya existe otro tratamiento activo con el nombre "${duplicado.nombre}".`
+        });
+      }
+    }
+
+    const fechaInicioEvaluar = fecha_inicio !== undefined
+      ? (fecha_inicio ? String(fecha_inicio).slice(0, 10) : null)
+      : existenteActual.fecha_inicio;
+    const fechaFinEvaluar = fecha_fin !== undefined
+      ? (fecha_fin ? String(fecha_fin).slice(0, 10) : null)
+      : existenteActual.fecha_fin;
+
+    if (fechaInicioEvaluar && fechaFinEvaluar && fechaFinEvaluar < fechaInicioEvaluar) {
+      return res.status(422).json({
+        status: 'error',
+        message: 'La fecha de fin no puede ser anterior a la fecha de inicio.'
+      });
+    }
+
     const updates = { updated_at: ahoraDateTime() };
-    if (nombre !== undefined) updates.nombre = String(nombre);
-    if (dosis !== undefined) updates.dosis = String(dosis);
+    if (nombre !== undefined) updates.nombre = String(nombre).trim();
+    if (dosis !== undefined) updates.dosis = String(dosis).trim();
     if (unidad !== undefined) updates.unidad = unidad;
     if (instrucciones !== undefined) updates.instrucciones = instrucciones;
     if (Array.isArray(dias)) {
@@ -1522,27 +1699,26 @@ app.put('/api/medicamentos/:id', async (req, res) => {
     } else if (frecuencia !== undefined) {
       updates.frecuencia = frecuencia;
     }
-    if (Array.isArray(horas)) updates.horas = formatearHoras(horas);
-    if (fecha_inicio !== undefined) updates.fecha_inicio = fecha_inicio ? String(fecha_inicio).slice(0, 10) : null;
-    if (fecha_fin !== undefined) updates.fecha_fin = fecha_fin ? String(fecha_fin).slice(0, 10) : null;
+    if (Array.isArray(horas)) {
+      const horasLimpias = [...new Set(formatearHoras(horas).filter(Boolean))].sort();
+      if (horasLimpias.length === 0) {
+        return res.status(422).json({ status: 'error', message: 'Debes indicar al menos un horario válido.' });
+      }
+      updates.horas = horasLimpias;
+    }
+    if (fecha_inicio !== undefined) updates.fecha_inicio = fechaInicioEvaluar;
+    if (fecha_fin !== undefined) updates.fecha_fin = fechaFinEvaluar;
 
-    const db = getDB();
     await db.collection('medicamentos').updateOne(filtroIdMongo(id), { $set: updates });
     await sincronizarTodasLasNotificaciones(db);
 
     const item = await db.collection('medicamentos').findOne(filtroIdMongo(id));
-    let respuestaItem;
-    if (item) {
-      const stringId = String(item._id || item.id || id);
-      respuestaItem = { ...item, id: stringId, _id: stringId };
-    } else {
-      respuestaItem = { id: String(id), _id: String(id), ...updates };
-    }
+    const stringId = String(item._id || item.id || id);
 
     return res.status(200).json({
       status: 'success',
       message: 'Medicamento actualizado correctamente',
-      data: respuestaItem
+      data: { ...item, id: stringId, _id: stringId }
     });
   } catch (error) {
     return res.status(500).json({
@@ -1556,7 +1732,22 @@ app.delete('/api/medicamentos/:id', async (req, res) => {
   try {
     const { id } = req.params;
     const db = getDB();
+
+    const existente = await db.collection('medicamentos').findOne(filtroIdMongo(id));
+    if (!existente) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Medicamento no encontrado.',
+        deleted_count: 0
+      });
+    }
+
+    const medIdStr = String(existente._id || existente.id || id);
     const result = await db.collection('medicamentos').deleteOne(filtroIdMongo(id));
+
+    if (result.deletedCount > 0) {
+      await db.collection('tomas_medicamentos').deleteMany({ medicamento_id: medIdStr });
+    }
 
     return res.status(200).json({
       status: 'success',
@@ -1728,664 +1919,6 @@ app.delete('/api/archivos/:id', async (req, res) => {
     return res.json({ mensaje: 'Archivo médico eliminado exitosamente' });
   } catch (error) {
     return res.status(500).json({ mensaje: 'Error al eliminar archivo médico', error: error.message });
-  }
-});
-
-// ==========================================
-// 2.6 RESUMEN DE CUENTA PARA CONFIGURACIÓN DE PERFIL
-// ==========================================
-
-app.get('/api/perfil/resumen', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    const db = getDB();
-
-    const usuario = email
-      ? await db.collection('usuarios').findOne(
-          { $or: [{ email }, { correo: email }] },
-          { projection: { password: 0, contrasena: 0 } }
-        )
-      : null;
-
-    const [pacientes, eventos, medicamentos, mediciones] = await Promise.all([
-      db.collection('pacientes').countDocuments(email ? { cuidador_email: email } : {}),
-      db.collection('eventos').countDocuments(email ? { usuario_id: email } : {}),
-      db.collection('medicamentos').countDocuments(email ? { user_email: email } : {}),
-      db.collection('mediciones').countDocuments(email ? { user_email: email } : {})
-    ]);
-
-    const contactos = Array.isArray(usuario?.contactos_emergencia)
-      ? usuario.contactos_emergencia.length
-      : 0;
-
-    return res.json({
-      usuario: usuario
-        ? {
-            ...usuario,
-            id: String(usuario.id || usuario._id || email),
-            rol: usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador'
-          }
-        : null,
-      metricas: {
-        pacientes,
-        contactos,
-        medicamentos,
-        eventos,
-        mediciones
-      }
-    });
-  } catch (error) {
-    return res.status(500).json({ mensaje: 'Error al obtener resumen de cuenta', error: error.message });
-  }
-});
-
-// ==========================================
-// 12. APIS EXCLUSIVAS PARA SMARTWATCH (WEAR OS)
-// ==========================================
-
-// A. VINCULACIÓN RÁPIDA DEL RELOJ MEDIANTE CÓDIGO DE 6 DÍGITOS
-app.post('/api/smartwatch/generar-codigo', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    if (!email) {
-      return res.status(422).json({ mensaje: 'Se requiere x-user-email para generar código de vinculación.' });
-    }
-
-    const codigo = String(Math.floor(100000 + Math.random() * 900000));
-    const expira = new Date(Date.now() + 10 * 60 * 1000).toISOString(); // 10 min
-
-    const db = getDB();
-    await db.collection('vinculacion_reloj').updateOne(
-      { user_email: email },
-      {
-        $set: {
-          user_email: email,
-          codigo,
-          expira_en: expira,
-          vinculado: false,
-          created_at: new Date().toISOString()
-        }
-      },
-      { upsert: true }
-    );
-
-    return res.json({ status: 'success', codigo, expira_en: expira });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-app.post('/api/smartwatch/vincular', async (req, res) => {
-  try {
-    const { codigo, modelo_reloj = 'Galaxy Watch Wear OS' } = req.body || {};
-    if (!codigo) {
-      return res.status(422).json({ status: 'error', mensaje: 'Ingresa el código de 6 dígitos.' });
-    }
-
-    const db = getDB();
-    const registro = await db.collection('vinculacion_reloj').findOne({
-      codigo: String(codigo).trim()
-    });
-
-    if (!registro) {
-      return res.status(404).json({ status: 'error', mensaje: 'Código inválido o no encontrado.' });
-    }
-
-    const email = registro.user_email;
-    const tokenReloj = crypto.randomBytes(24).toString('hex');
-
-    await db.collection('vinculacion_reloj').updateOne(
-      { _id: registro._id },
-      {
-        $set: {
-          vinculado: true,
-          modelo_reloj: String(modelo_reloj),
-          token_reloj: tokenReloj,
-          ultima_conexion: new Date().toISOString()
-        }
-      }
-    );
-
-    const paciente = await db.collection('pacientes').findOne({ cuidador_email: email });
-
-    return res.json({
-      status: 'success',
-      mensaje: 'Smartwatch vinculado correctamente',
-      token_reloj: tokenReloj,
-      user_email: email,
-      paciente_nombre: paciente?.nombre || 'Paciente Pulso'
-    });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-// B. TELEMETRÍA CONTINUA DEL RELOJ (BPM, SPO2, TEMPERATURA, PASOS, BATERÍA)
-app.post('/api/smartwatch/telemetria', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    const body = req.body || {};
-
-    const bpm = body.bpm ?? body.heart_rate ?? body.frecuencia_cardiaca;
-    const spo2 = body.spo2 ?? body.oxygen ?? body.oxigeno;
-    const temperatura = body.temperatura ?? body.temp;
-    const pasos = body.pasos ?? body.steps;
-    const bateria = body.bateria ?? body.battery;
-    const modelo_reloj = body.modelo_reloj || 'Galaxy Watch Wear OS';
-
-    if (!email) {
-      return res.status(422).json({ status: 'error', mensaje: 'Falta x-user-email del paciente/cuidador.' });
-    }
-
-    const db = getDB();
-    const now = ahoraDateTime();
-    const lecturasInsertadas = [];
-
-    // Mantener activo el vínculo del reloj en cada sincronización
-    await db.collection('vinculacion_reloj').updateOne(
-      { user_email: email },
-      {
-        $set: {
-          user_email: email,
-          vinculado: true,
-          modelo_reloj: String(modelo_reloj),
-          ultima_conexion: new Date().toISOString(),
-          ...(bateria !== undefined && bateria !== null ? { bateria: Number(bateria) } : {})
-        }
-      },
-      { upsert: true }
-    );
-
-    if (bpm !== undefined && bpm !== null && Number(bpm) > 0) {
-      lecturasInsertadas.push({
-        user_email: email,
-        tipo_medicion: 'Frecuencia cardíaca',
-        valor: String(bpm),
-        unidad: 'bpm',
-        origen: String(modelo_reloj),
-        notas: 'Lectura automática smartwatch',
-        fecha_hora: now,
-        created_at: now,
-        updated_at: now
-      });
-    }
-
-    if (spo2 !== undefined && spo2 !== null && Number(spo2) > 0) {
-      lecturasInsertadas.push({
-        user_email: email,
-        tipo_medicion: 'Oxígeno en sangre',
-        valor: String(spo2),
-        unidad: '%',
-        origen: String(modelo_reloj),
-        notas: 'Lectura automática smartwatch',
-        fecha_hora: now,
-        created_at: now,
-        updated_at: now
-      });
-    }
-
-    if (temperatura !== undefined && temperatura !== null && Number(temperatura) > 0) {
-      lecturasInsertadas.push({
-        user_email: email,
-        tipo_medicion: 'Temperatura',
-        valor: Number(temperatura).toFixed(1),
-        unidad: '°C',
-        origen: String(modelo_reloj),
-        notas: 'Lectura smartwatch',
-        fecha_hora: now,
-        created_at: now,
-        updated_at: now
-      });
-    }
-
-    if (pasos !== undefined && pasos !== null && Number(pasos) >= 0) {
-      lecturasInsertadas.push({
-        user_email: email,
-        tipo_medicion: 'Pasos diarios',
-        valor: String(pasos),
-        unidad: 'pasos',
-        origen: String(modelo_reloj),
-        notas: 'Conteo diario smartwatch',
-        fecha_hora: now,
-        created_at: now,
-        updated_at: now
-      });
-    }
-
-    if (bateria !== undefined && bateria !== null && Number(bateria) >= 0) {
-      lecturasInsertadas.push({
-        user_email: email,
-        tipo_medicion: 'Batería smartwatch',
-        valor: String(bateria),
-        unidad: '%',
-        origen: String(modelo_reloj),
-        notas: 'Estado de batería del reloj',
-        fecha_hora: now,
-        created_at: now,
-        updated_at: now
-      });
-    }
-
-    if (lecturasInsertadas.length > 0) {
-      await db.collection('mediciones').insertMany(lecturasInsertadas);
-    }
-
-    // Alerta automática si ritmo cardíaco fuera de rango (< 45 o > 130 bpm)
-    if (bpm && (Number(bpm) < 45 || Number(bpm) > 130)) {
-      await db.collection('notificaciones').insertOne({
-        id: crypto.randomBytes(8).toString('hex'),
-        recordatorio_key: `bpm_anomalo_${email}_${Date.now()}`,
-        modulo: 'emergencia',
-        user_email: email,
-        titulo: `Alerta de Ritmo Cardíaco: ${bpm} bpm`,
-        mensaje: `El smartwatch detectó una frecuencia cardíaca fuera de rango (${bpm} bpm).`,
-        tipo: 'alerta',
-        leida: false,
-        eliminada: false,
-        fecha: new Date().toISOString()
-      });
-    }
-
-    // Alerta automática si temperatura fuera de rango (>= 38.0 °C o < 35.0 °C)
-    if (temperatura !== undefined && temperatura !== null && Number(temperatura) > 0) {
-      const tempNum = Number(temperatura);
-      if (tempNum >= 38.0 || tempNum < 35.0) {
-        await db.collection('notificaciones').insertOne({
-          id: crypto.randomBytes(8).toString('hex'),
-          recordatorio_key: `temp_anomala_${email}_${Date.now()}`,
-          modulo: 'emergencia',
-          user_email: email,
-          titulo: tempNum >= 38.0
-            ? `Alerta de Fiebre: ${tempNum.toFixed(1)} °C`
-            : `Alerta de Hipotermia: ${tempNum.toFixed(1)} °C`,
-          mensaje: `Se registró una temperatura corporal fuera de rango (${tempNum.toFixed(1)} °C) desde el smartwatch.`,
-          tipo: 'alerta',
-          leida: false,
-          eliminada: false,
-          fecha: new Date().toISOString()
-        });
-      }
-    }
-
-    return res.status(201).json({
-      status: 'success',
-      mensaje: 'Telemetría sincronizada',
-      registradas: lecturasInsertadas.length
-    });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-// B.2 CONSULTAR HISTORIAL DE TEMPERATURA DEL SMARTWATCH
-app.get('/api/smartwatch/temperatura', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    const db = getDB();
-    const filtro = {
-      tipo_medicion: 'Temperatura',
-      ...(email ? { user_email: email } : {})
-    };
-
-    const docs = await db
-      .collection('mediciones')
-      .find(filtro)
-      .sort({ fecha_hora: -1, _id: -1 })
-      .limit(30)
-      .toArray();
-
-    return res.json({
-      status: 'success',
-      ultima: docs[0] || null,
-      data: docs
-    });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message, data: [] });
-  }
-});
-
-// B.3 REGISTRAR TEMPERATURA INDIVIDUAL DESDE EL SMARTWATCH
-app.post('/api/smartwatch/temperatura', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    const {
-      temperatura,
-      valor,
-      modelo_reloj = 'Galaxy Watch Wear OS',
-      notas = 'Lectura de temperatura smartwatch'
-    } = req.body || {};
-
-    if (!email) {
-      return res.status(422).json({ status: 'error', mensaje: 'Falta x-user-email del paciente/cuidador.' });
-    }
-
-    const tempRaw = temperatura !== undefined ? temperatura : valor;
-    const tempNum = Number(tempRaw);
-
-    if (tempRaw === undefined || tempRaw === null || Number.isNaN(tempNum) || tempNum <= 0) {
-      return res.status(422).json({ status: 'error', mensaje: 'Debes enviar una temperatura válida en °C.' });
-    }
-
-    const db = getDB();
-    const now = ahoraDateTime();
-    const valorFormateado = tempNum.toFixed(1);
-
-    const registro = {
-      user_email: email,
-      tipo_medicion: 'Temperatura',
-      valor: valorFormateado,
-      unidad: '°C',
-      origen: String(modelo_reloj),
-      notas: String(notas),
-      fecha_hora: now,
-      created_at: now,
-      updated_at: now
-    };
-
-    const result = await db.collection('mediciones').insertOne(registro);
-
-    // Alerta automática si hay fiebre (>= 38.0 °C) o hipotermia (< 35.0 °C)
-    if (tempNum >= 38.0 || tempNum < 35.0) {
-      await db.collection('notificaciones').insertOne({
-        id: crypto.randomBytes(8).toString('hex'),
-        recordatorio_key: `temp_anomala_${email}_${Date.now()}`,
-        modulo: 'emergencia',
-        user_email: email,
-        titulo: tempNum >= 38.0
-          ? `Alerta de Fiebre: ${valorFormateado} °C`
-          : `Alerta de Hipotermia: ${valorFormateado} °C`,
-        mensaje: `Se registró una temperatura corporal fuera de rango (${valorFormateado} °C) desde el smartwatch.`,
-        tipo: 'alerta',
-        leida: false,
-        eliminada: false,
-        fecha: new Date().toISOString()
-      });
-    }
-
-    return res.status(201).json({
-      status: 'success',
-      mensaje: 'Temperatura registrada correctamente',
-      data: {
-        ...registro,
-        id: String(result.insertedId),
-        _id: String(result.insertedId)
-      }
-    });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-// C. ALERTA DE CAÍDA AUTOMÁTICA O BOTÓN SOS DESDE EL RELOJ
-app.post('/api/smartwatch/emergencia', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    const {
-      tipo_evento = 'SOS_MANUAL', // 'CAIDA_DETECTADA' | 'SOS_MANUAL'
-      bpm = null,
-      latitud = null,
-      longitud = null
-    } = req.body || {};
-
-    if (!email) {
-      return res.status(422).json({ status: 'error', mensaje: 'Se requiere x-user-email.' });
-    }
-
-    const db = getDB();
-    const paciente = await db.collection('pacientes').findOne({ cuidador_email: email });
-    const usuario = await db.collection('usuarios').findOne({ $or: [{ email }, { correo: email }] });
-
-    const nombrePaciente = paciente?.nombre || 'Adulto mayor';
-    const esCaida = String(tipo_evento).toUpperCase() === 'CAIDA_DETECTADA';
-    const tituloAlerta = esCaida
-      ? `¡CAÍDA DETECTADA! — ${nombrePaciente}`
-      : `¡BOTÓN SOS ACTIVADO! — ${nombrePaciente}`;
-
-    const linkMaps = latitud && longitud
-      ? `https://maps.google.com/?q=${latitud},${longitud}`
-      : '';
-
-    const mensajeAlerta = `${tituloAlerta}.${bpm ? ` Ritmo cardíaco: ${bpm} bpm.` : ''}${
-      linkMaps ? ` Ubicación GPS: ${linkMaps}` : ' Ubicación enviada al teléfono del cuidador.'
-    }`;
-
-    const alertaDoc = {
-      id: crypto.randomBytes(8).toString('hex'),
-      recordatorio_key: `sos_watch_${email}_${Date.now()}`,
-      modulo: 'emergencia',
-      user_email: email,
-      tipo_evento: String(tipo_evento).toUpperCase(),
-      titulo: tituloAlerta,
-      mensaje: mensajeAlerta,
-      bpm,
-      latitud,
-      longitud,
-      maps_url: linkMaps,
-      tipo: 'alerta',
-      leida: false,
-      eliminada: false,
-      atendida: false,
-      fecha: new Date().toISOString()
-    };
-
-    await db.collection('notificaciones').insertOne(alertaDoc);
-
-    const contactos = Array.isArray(usuario?.contactos_emergencia) ? usuario.contactos_emergencia : [];
-    if (paciente?.contacto_emergencia_telefono) {
-      contactos.unshift({
-        nombre: paciente.contacto_emergencia_nombre || 'Contacto Principal',
-        relacion: paciente.contacto_emergencia_parentesco || 'Emergencia',
-        telefono: paciente.contacto_emergencia_telefono
-      });
-    }
-
-    return res.status(201).json({
-      status: 'success',
-      mensaje: 'Alerta de emergencia disparada',
-      alerta: alertaDoc,
-      contactos_emergencia: contactos
-    });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-// D. RECORDATORIOS DE MEDICAMENTOS PARA LA PANTALLA DEL RELOJ (HOY)
-app.get('/api/smartwatch/medicamentos-hoy', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    if (!email) return res.json({ status: 'success', data: [] });
-
-    const db = getDB();
-    const { diaHoy, hoyStr } = obtenerTiempoMexico();
-
-    const meds = await db.collection('medicamentos').find({ user_email: email }).toArray();
-    const agendaHoy = [];
-
-    for (const med of meds) {
-      const diasNorm = normalizarDias(med.dias);
-      const aplicaHoy =
-        diasNorm.length === 0 ||
-        diasNorm.includes(diaHoy) ||
-        diasNorm.includes('diario') ||
-        diasNorm.includes('todos');
-
-      if (!aplicaHoy) continue;
-
-      const fechaInicio = med.fecha_inicio ? String(med.fecha_inicio).slice(0, 10) : null;
-      const fechaFin = med.fecha_fin ? String(med.fecha_fin).slice(0, 10) : null;
-      if (fechaInicio && hoyStr < fechaInicio) continue;
-      if (fechaFin && hoyStr > fechaFin) continue;
-
-      const medId = String(med._id || med.id || '');
-      const horas = Array.isArray(med.horas) ? formatearHoras(med.horas) : [];
-      const historial = med.tomas_historial && typeof med.tomas_historial === 'object' ? med.tomas_historial : {};
-      const tomadasHoy = Array.isArray(historial[hoyStr]) ? historial[hoyStr] : [];
-
-      for (const hora of horas) {
-        agendaHoy.push({
-          medicamento_id: medId,
-          nombre: med.nombre,
-          dosis: `${med.dosis} ${med.unidad || ''}`.trim(),
-          instrucciones: med.instrucciones || '',
-          hora,
-          tomado: tomadasHoy.includes(hora)
-        });
-      }
-    }
-
-    agendaHoy.sort((a, b) => a.hora.localeCompare(b.hora));
-    return res.json({ status: 'success', fecha: hoyStr, data: agendaHoy });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message, data: [] });
-  }
-});
-
-// E. MARCAR TOMA DESDE EL SMARTWATCH (SINCRONIZA CON WEB Y MÓVIL)
-app.post('/api/smartwatch/medicamentos/:id/tomar', async (req, res) => {
-  try {
-    const rawId = String(req.params.id || '');
-    const { hora, tomado = true } = req.body || {};
-    const db = getDB();
-
-    const med = await db.collection('medicamentos').findOne(filtroIdMongo(rawId));
-    if (!med) {
-      return res.status(404).json({ status: 'error', mensaje: 'Medicamento no encontrado' });
-    }
-
-    const medId = String(med._id || med.id || rawId);
-    const hoyStr = fechaHoyMexico();
-    const horaObj = hora ? formatearHoras([hora])[0] : (med.horas?.[0] || '08:00');
-    const estadoTomado = Boolean(tomado);
-
-    await db.collection('tomas_medicamentos').updateOne(
-      { medicamento_id: medId, fecha: hoyStr, hora: horaObj },
-      {
-        $set: {
-          medicamento_id: medId,
-          nombre_medicamento: med.nombre,
-          fecha: hoyStr,
-          hora: horaObj,
-          tomado: estadoTomado,
-          origen: 'Smartwatch Wear OS',
-          updated_at: new Date().toISOString()
-        }
-      },
-      { upsert: true }
-    );
-
-    const historial = med.tomas_historial && typeof med.tomas_historial === 'object' ? { ...med.tomas_historial } : {};
-    const setDia = new Set(Array.isArray(historial[hoyStr]) ? formatearHoras(historial[hoyStr]) : []);
-    if (estadoTomado) setDia.add(horaObj);
-    else setDia.delete(horaObj);
-    historial[hoyStr] = [...setDia];
-
-    await db.collection('medicamentos').updateMany(filtroIdMongo(medId), {
-      $set: { tomas_historial: historial, horas_tomadas_hoy: historial[hoyStr] }
-    });
-
-    if (estadoTomado) {
-      const keyToma = `toma_${medId}_${hoyStr}_${horaObj}`;
-      const yaExiste = await db.collection('notificaciones').findOne({ recordatorio_key: keyToma });
-      if (!yaExiste) {
-        await db.collection('notificaciones').insertOne({
-          id: crypto.randomBytes(8).toString('hex'),
-          recordatorio_key: keyToma,
-          modulo: 'medicamentos',
-          user_email: med.user_email || '',
-          titulo: `Toma confirmada en reloj: ${med.nombre}`,
-          mensaje: `El adulto mayor confirmó ${med.dosis} ${med.unidad || ''} (${horaObj} hrs) desde el smartwatch.`,
-          tipo: 'recordatorio',
-          leida: false,
-          eliminada: false,
-          fecha: new Date().toISOString()
-        });
-      }
-    }
-
-    return res.json({ status: 'success', medicamento_id: medId, hora: horaObj, tomado: estadoTomado });
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-// F. LISTAR RELOJES VINCULADOS DE LA CUENTA
-app.get('/api/smartwatch/dispositivos', async (req, res) => {
-  try {
-    const email = resolverEmail(req);
-    if (!email) return res.json([]);
-
-    const db = getDB();
-    const registros = await db
-      .collection('vinculacion_reloj')
-      .find({ user_email: email, vinculado: true })
-      .toArray();
-
-    return res.json(registros);
-  } catch (error) {
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-// G. ELIMINAR DISPOSITIVO VINCULADO POR ID
-app.delete('/api/smartwatch/dispositivos/:id', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const email = resolverEmail(req);
-    const db = getDB();
-
-    const filtro = {
-      ...filtroIdMongo(id),
-      ...(email ? { user_email: email } : {})
-    };
-
-    const resultado = await db.collection('vinculacion_reloj').deleteOne(filtro);
-
-    if (resultado.deletedCount === 0) {
-      return res.status(404).json({ mensaje: 'Dispositivo no encontrado.' });
-    }
-
-    return res.json({
-      status: 'success',
-      ok: true,
-      mensaje: 'Dispositivo eliminado correctamente.',
-      id
-    });
-  } catch (error) {
-    console.error('Error al eliminar dispositivo:', error);
-    return res.status(500).json({ status: 'error', mensaje: error.message });
-  }
-});
-
-// H. DESVINCULAR DISPOSITIVO POR ID O POR MODELO_RELOJ
-app.post('/api/smartwatch/desvincular', async (req, res) => {
-  try {
-    const { id, modelo_reloj } = req.body || {};
-    const email = resolverEmail(req);
-    const db = getDB();
-
-    const filtro = {};
-    if (email) filtro.user_email = email;
-
-    if (id) {
-      Object.assign(filtro, filtroIdMongo(id));
-    } else if (modelo_reloj) {
-      filtro.modelo_reloj = String(modelo_reloj);
-    } else {
-      return res.status(400).json({ mensaje: 'Debes indicar el id o modelo_reloj.' });
-    }
-
-    const resultado = await db.collection('vinculacion_reloj').deleteMany(filtro);
-
-    return res.json({
-      status: 'success',
-      ok: true,
-      mensaje: 'Dispositivo desvinculado correctamente.',
-      eliminados: resultado.deletedCount
-    });
-  } catch (error) {
-    console.error('Error al desvincular dispositivo:', error);
-    return res.status(500).json({ status: 'error', mensaje: error.message });
   }
 });
 
