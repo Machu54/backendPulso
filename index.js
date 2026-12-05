@@ -797,6 +797,23 @@ app.post('/api/historial-medico', async (req, res) => {
 // 5. MEDICIONES DE SALUD + TELEMETRÍA INTELIGENTE DEL RELOJ
 // ==========================================
 
+// Endpoint para desvincular / eliminar el dispositivo desde la web
+app.delete('/api/dispositivo/estado', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const db = getDB();
+    const filtro = email ? { user_email: email } : {};
+    const result = await db.collection('estado_dispositivo').deleteMany(filtro);
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Dispositivo desvinculado correctamente',
+      deleted_count: result.deletedCount
+    });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
 // Endpoint para estado real del reloj (expira automáticamente a los 60 segundos sin ping)
 app.get('/api/dispositivo/estado', async (req, res) => {
   try {
