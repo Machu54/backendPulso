@@ -794,8 +794,23 @@ app.post('/api/historial-medico', async (req, res) => {
 });
 
 // ==========================================
-// 5. MEDICIONES DE SALUD (FILTRADAS POR CUENTA)
+// 5. MEDICIONES DE SALUD + TELEMETRÍA INTELIGENTE DEL RELOJ
 // ==========================================
+
+// Endpoint para las 4 tarjetas de "Inicio" (siempre al día, sin saturar historial)
+app.get('/api/dispositivo/estado', async (req, res) => {
+  try {
+    const email = resolverEmail(req);
+    const db = getDB();
+    const estado = await db.collection('estado_dispositivo').findOne(
+      email ? { user_email: email } : {},
+      { sort: { updated_at: -1 } }
+    );
+    return res.status(200).json({ status: 'success', data: estado || null });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
 
 app.get('/api/mediciones', async (req, res) => {
   try {
@@ -803,7 +818,13 @@ app.get('/api/mediciones', async (req, res) => {
     const db = getDB();
     const filtro = email ? { user_email: email } : {};
 
-    const docs = await db.collection('mediciones').find(filtro).toArray();
+    const docs = await db
+      .collection('mediciones')
+      .find(filtro)
+      .sort({ fecha_hora: -1, created_at: -1 })
+      .limit(200)
+      .toArray();
+
     const mediciones = docs.map((item) => {
       const id = String(item._id || item.id || '');
       return { ...item, id, _id: id };
@@ -817,32 +838,168 @@ app.get('/api/mediciones', async (req, res) => {
 
 app.post('/api/mediciones', async (req, res) => {
   try {
-    const { tipo_medicion, valor, unidad, notas, fecha_hora, origen } = req.body || {};
-    if (!tipo_medicion || !valor || !unidad) {
+    const { tipo_medicion, valor, unidad, notas, fecha_hora, origen, dispositivo } = req.body || {};
+    if (!tipo_medicion || valor === undefined || valor === null || !unidad) {
       return res.status(422).json({ status: 'error', message: 'tipo_medicion, valor y unidad son obligatorios.' });
     }
 
     const email = resolverEmail(req, '');
+    const db = getDB();
     const now = ahoraDateTime();
+    const hoyStr = fechaHoyMexico();
+    const tipoNorm = String(tipo_medicion).trim();
+    const tipoLower = tipoNorm.toLowerCase();
+    const origenStr = origen ? String(origen) : 'Manual / App Móvil';
+    const esReloj = /watch|reloj|bluetooth|wear/i.test(origenStr);
+    const valorNum = parseFloat(String(valor).replace(/[^\d.-]/g, ''));
 
+    // 1) Actualizar siempre el estado en vivo para la pantalla "Inicio"
+    if (email) {
+      const camposVivo = {
+        user_email: email,
+        dispositivo: dispositivo || 'Galaxy Watch 6',
+        conectado: true,
+        updated_at: now
+      };
+
+      if (tipoLower.includes('cardíaca') || tipoLower.includes('cardiaca') || tipoLower.includes('pulso')) {
+        camposVivo.frecuencia_cardiaca = { valor: String(valor), unidad, fecha_hora: fecha_hora || now };
+      } else if (tipoLower.includes('oxígeno') || tipoLower.includes('oxigeno') || tipoLower.includes('spo2')) {
+        camposVivo.oxigeno_sangre = { valor: String(valor), unidad, fecha_hora: fecha_hora || now };
+      } else if (tipoLower.includes('pasos')) {
+        camposVivo.pasos_diarios = { valor: String(valor), unidad, fecha_hora: fecha_hora || now, fecha: hoyStr };
+      } else if (tipoLower.includes('batería') || tipoLower.includes('bateria')) {
+        camposVivo.bateria = { valor: String(valor), unidad, fecha_hora: fecha_hora || now };
+      }
+
+      await db.collection('estado_dispositivo').updateOne(
+        { user_email: email },
+        { $set: camposVivo },
+        { upsert: true }
+      );
+    }
+
+    // 2) Batería: solo telemetría (no ensucia el historial clínico de mediciones)
+    if (tipoLower.includes('batería') || tipoLower.includes('bateria')) {
+      return res.status(200).json({
+        status: 'success',
+        guardado_historial: false,
+        message: 'Estado de batería actualizado en tiempo real.'
+      });
+    }
+
+    // 3) Pasos diarios: consolidar 1 solo registro acumulado por día
+    if (tipoLower.includes('pasos')) {
+      const filtroPasosHoy = {
+        user_email: email || null,
+        tipo_medicion: 'Pasos diarios',
+        fecha_dia: hoyStr
+      };
+
+      const existenteHoy = await db.collection('mediciones').findOne(filtroPasosHoy);
+      if (existenteHoy) {
+        const prevNum = parseFloat(existenteHoy.valor) || 0;
+        const nuevoValor = Number.isFinite(valorNum) ? String(Math.max(prevNum, valorNum)) : String(valor);
+        await db.collection('mediciones').updateOne(
+          { _id: existenteHoy._id },
+          {
+            $set: {
+              valor: nuevoValor,
+              fecha_hora: fecha_hora || now,
+              updated_at: now
+            }
+          }
+        );
+        const stringId = String(existenteHoy._id);
+        return res.status(200).json({
+          status: 'success',
+          guardado_historial: true,
+          message: 'Pasos diarios actualizados',
+          data: { ...existenteHoy, valor: nuevoValor, id: stringId, _id: stringId }
+        });
+      }
+
+      const docPasos = {
+        user_email: email || null,
+        tipo_medicion: 'Pasos diarios',
+        valor: String(valor),
+        unidad: unidad || 'pasos',
+        origen: origenStr,
+        notas: notas || 'Acumulado del día',
+        fecha_dia: hoyStr,
+        fecha_hora: fecha_hora || now,
+        created_at: now,
+        updated_at: now
+      };
+      const insPasos = await db.collection('mediciones').insertOne(docPasos);
+      const idPasos = String(insPasos.insertedId);
+      return res.status(201).json({
+        status: 'success',
+        guardado_historial: true,
+        data: { ...docPasos, id: idPasos, _id: idPasos }
+      });
+    }
+
+    // 4) Filtro de relevancia clínica cuando proviene automático del reloj
+    if (esReloj && Number.isFinite(valorNum)) {
+      const esPulso = tipoLower.includes('cardíaca') || tipoLower.includes('cardiaca') || tipoLower.includes('pulso');
+      const esOxigeno = tipoLower.includes('oxígeno') || tipoLower.includes('oxigeno') || tipoLower.includes('spo2');
+
+      const esAnomalo =
+        (esPulso && (valorNum > 100 || valorNum < 55)) ||
+        (esOxigeno && valorNum < 94);
+
+      const ultima = await db.collection('mediciones').findOne(
+        { user_email: email || null, tipo_medicion: tipoNorm },
+        { sort: { created_at: -1 } }
+      );
+
+      if (ultima && ultima.created_at) {
+        const msTranscurridos = Date.now() - new Date(ultima.created_at.replace(' ', 'T') + 'Z').getTime();
+        const minTranscurridos = Math.abs(msTranscurridos) / 60000;
+        const ultimoNum = parseFloat(ultima.valor);
+        const delta = Number.isFinite(ultimoNum) ? Math.abs(valorNum - ultimoNum) : 999;
+
+        // Si es anómalo: anti-rebote de 2 minutos para no saturar durante una alerta
+        if (esAnomalo && minTranscurridos < 2) {
+          return res.status(200).json({
+            status: 'success',
+            guardado_historial: false,
+            message: 'Lectura anómala reciente ya registrada (anti-rebote 2 min).'
+          });
+        }
+
+        // Si es normal: guardar solo cada 15 min o si hubo un cambio brusco (>= 8 bpm o >= 3% SpO2)
+        const cambioSignificativo = (esPulso && delta >= 8) || (esOxigeno && delta >= 3);
+        if (!esAnomalo && minTranscurridos < 15 && !cambioSignificativo) {
+          return res.status(200).json({
+            status: 'success',
+            guardado_historial: false,
+            message: 'Lectura estable omitida en historial (muestreo cada 15 min).'
+          });
+        }
+      }
+    }
+
+    // 5) Guardar lectura significativa o manual
     const data = {
       user_email: email || null,
-      tipo_medicion: String(tipo_medicion),
+      tipo_medicion: tipoNorm,
       valor: String(valor),
       unidad: String(unidad),
-      origen: origen ? String(origen) : 'Manual / App Móvil',
+      origen: origenStr,
       notas: notas || 'Sin notas',
       fecha_hora: fecha_hora || now,
       created_at: now,
       updated_at: now
     };
 
-    const db = getDB();
     const result = await db.collection('mediciones').insertOne(data);
     const stringId = String(result.insertedId);
 
     return res.status(201).json({
       status: 'success',
+      guardado_historial: true,
       message: 'Medición registrada correctamente',
       data: { ...data, id: stringId, _id: stringId }
     });
@@ -850,25 +1007,6 @@ app.post('/api/mediciones', async (req, res) => {
     return res.status(500).json({
       status: 'error',
       message: 'Error al guardar la medición: ' + error.message
-    });
-  }
-});
-
-app.delete('/api/mediciones/:id', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const db = getDB();
-    const result = await db.collection('mediciones').deleteOne(filtroIdMongo(id));
-
-    return res.status(200).json({
-      status: 'success',
-      message: 'Medición eliminada correctamente',
-      deleted_count: result.deletedCount
-    });
-  } catch (error) {
-    return res.status(500).json({
-      status: 'error',
-      message: 'Error al eliminar la medición: ' + error.message
     });
   }
 });
