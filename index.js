@@ -1403,13 +1403,31 @@ app.post('/api/notificaciones', async (req, res) => {
     const hoyStr = fechaHoyMexico();
     const tituloStr = String(titulo).trim();
     const mensajeStr = mensaje ? String(mensaje).trim() : '';
+    const tipoStr = tipo || 'recordatorio';
 
+    // 1. Si trae recordatorio_key (incluso si fue eliminada), devolver la existente sin duplicar
     if (recordatorio_key) {
       const existente = await db.collection('notificaciones').findOne({ recordatorio_key });
       if (existente) {
         const idExistente = String(existente.id || existente._id || '');
-        return res.json({ ...existente, id: idExistente, _id: idExistente });
+        return res.status(200).json({ ...existente, id: idExistente, _id: idExistente, duplicada_omitida: true });
       }
+    }
+
+    // 2. Bloquear re-envíos del mismo título/cuenta (activos o eliminados)
+    const hace30Min = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const filtroDuplicado = {
+      user_email: email || '',
+      titulo: tituloStr,
+      ...(tipoStr === 'bateria_baja'
+        ? { fecha: { $regex: `^${hoyStr}` } } // Batería baja: máximo 1 vez al día
+        : { fecha: { $gte: hace30Min } })     // Alertas SOS/caída/ritmo: anti-rebote de 30 minutos
+    };
+
+    const duplicada = await db.collection('notificaciones').findOne(filtroDuplicado);
+    if (duplicada) {
+      const idDup = String(duplicada.id || duplicada._id || '');
+      return res.status(200).json({ ...duplicada, id: idDup, _id: idDup, duplicada_omitida: true });
     }
 
     const nueva = {
@@ -1420,7 +1438,7 @@ app.post('/api/notificaciones', async (req, res) => {
       titulo: tituloStr,
       mensaje: mensajeStr,
       ubicacion: ubicacion ? String(ubicacion) : '',
-      tipo: tipo || 'recordatorio',
+      tipo: tipoStr,
       leida: false,
       eliminada: false,
       fecha: new Date().toISOString()
