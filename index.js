@@ -65,6 +65,9 @@ async function verificarPassword(passwordPlana, hashGuardado) {
 }
 
 function resolverEmail(req, defaultEmail = '') {
+  if (req.headers['x-cuenta-principal']) {
+    return String(req.headers['x-cuenta-principal']).trim().toLowerCase();
+  }
   if (req.query && req.query.paciente_email) {
     return String(req.query.paciente_email).trim().toLowerCase();
   }
@@ -79,6 +82,22 @@ function resolverEmail(req, defaultEmail = '') {
   }
   return defaultEmail;
 }
+
+// Middleware de seguridad: impide que un familiar modifique o borre datos en el servidor
+function bloquearSiSoloLectura(req, res, next) {
+  const rolHeader = String(req.headers['x-user-rol'] || '').trim().toLowerCase();
+  const esEscritura = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
+  const rutasPermitidas = ['/api/iniciar-sesion', '/api/cerrar-sesion', '/api/chat/enviar'];
+
+  if (esEscritura && rolHeader === 'familiar' && !rutasPermitidas.includes(req.path)) {
+    return res.status(403).json({
+      mensaje: 'Tu cuenta tiene permisos de solo lectura (Familiar / Red de Apoyo).'
+    });
+  }
+  return next();
+}
+
+app.use(bloquearSiSoloLectura);
 
 function filtroIdMongo(id) {
   const idStr = String(id);
@@ -194,6 +213,7 @@ app.post('/api/iniciar-sesion', async (req, res) => {
     const nombre = usuario.nombre || usuario.name || 'Usuario Pulso';
     const tokenAcceso = crypto.randomBytes(30).toString('hex');
     const rolSeguro = usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador';
+    const esFamiliar = rolSeguro === 'familiar' && Boolean(usuario.cuidador_principal_email);
 
     return res.json({
       mensaje: 'Inicio de sesión exitoso',
@@ -209,7 +229,9 @@ app.post('/api/iniciar-sesion', async (req, res) => {
           usuario.foto ||
           usuario.avatar ||
           `https://ui-avatars.com/api/?name=${encodeURIComponent(nombre)}&background=0D8ABC&color=fff`,
-        rol: rolSeguro
+        rol: rolSeguro,
+        solo_lectura: esFamiliar,
+        cuidador_principal_email: esFamiliar ? usuario.cuidador_principal_email : emailLimpio
       }
     });
   } catch (error) {
@@ -219,7 +241,8 @@ app.post('/api/iniciar-sesion', async (req, res) => {
 
 app.get('/api/usuario', async (req, res) => {
   try {
-    const email = resolverEmail(req, '');
+    const emailPropio = String(req.headers['x-user-email'] || req.query?.user_email || '').trim().toLowerCase();
+    const email = emailPropio || resolverEmail(req, '');
     if (!email) return res.json(null);
 
     const db = getDB();
@@ -232,11 +255,15 @@ app.get('/api/usuario', async (req, res) => {
 
     const id = String(usuario.id || usuario._id || usuario.email || '');
     const rolSeguro = usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador';
+    const esFamiliar = rolSeguro === 'familiar' && Boolean(usuario.cuidador_principal_email);
+
     return res.json({
       ...usuario,
       id,
       _id: id,
       rol: rolSeguro,
+      solo_lectura: esFamiliar,
+      cuidador_principal_email: esFamiliar ? usuario.cuidador_principal_email : email,
       nombre: usuario.nombre || usuario.name || 'Usuario Pulso',
       name: usuario.nombre || usuario.name || 'Usuario Pulso'
     });
@@ -255,7 +282,7 @@ app.post('/api/cerrar-sesion', (req, res) => {
 
 app.put('/api/perfil', async (req, res) => {
   try {
-    const email = resolverEmail(req);
+    const email = String(req.headers['x-user-email'] || resolverEmail(req)).trim().toLowerCase();
     const { nombre, telefono, password } = req.body || {};
 
     const datosPerfil = {
@@ -641,6 +668,108 @@ app.get('/api/perfil/resumen', async (req, res) => {
 });
 
 // ==========================================
+// 2.7 RED DE APOYO / CUIDADORES SECUNDARIOS (SOLO LECTURA MÓVIL)
+// ==========================================
+
+app.get('/api/cuidadores-secundarios', async (req, res) => {
+  try {
+    const emailPrincipal = resolverEmail(req);
+    if (!emailPrincipal) return res.json([]);
+
+    const db = getDB();
+    const lista = await db
+      .collection('usuarios')
+      .find(
+        { cuidador_principal_email: emailPrincipal, rol: 'familiar' },
+        { projection: { password: 0, contrasena: 0 } }
+      )
+      .sort({ created_at: -1 })
+      .toArray();
+
+    return res.json(lista);
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al obtener cuidadores', error: error.message });
+  }
+});
+
+app.post('/api/cuidadores-secundarios', async (req, res) => {
+  try {
+    const emailPrincipal = resolverEmail(req);
+    const { nombre, parentesco, telefono, email, password } = req.body || {};
+
+    if (!emailPrincipal) {
+      return res.status(401).json({ mensaje: 'Sesión del cuidador principal no identificada.' });
+    }
+    if (!nombre || String(nombre).trim().length < 3) {
+      return res.status(422).json({ mensaje: 'El nombre completo es obligatorio.' });
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim())) {
+      return res.status(422).json({ mensaje: 'Ingresa un correo electrónico válido.' });
+    }
+    if (!password || String(password).length < 6) {
+      return res.status(422).json({ mensaje: 'La contraseña debe tener al menos 6 caracteres.' });
+    }
+
+    const emailLower = String(email).trim().toLowerCase();
+    const db = getDB();
+
+    const existe = await db.collection('usuarios').findOne({
+      $or: [{ email: emailLower }, { correo: emailLower }]
+    });
+    if (existe) {
+      return res.status(422).json({ mensaje: 'Ese correo ya está registrado en el sistema.' });
+    }
+
+    const hash = await cifrarPasswordLaravel(password);
+    const nuevoFamiliar = {
+      id: emailLower,
+      _id: emailLower,
+      nombre: String(nombre).trim(),
+      name: String(nombre).trim(),
+      parentesco: parentesco ? String(parentesco).trim() : 'Familiar',
+      telefono: telefono ? String(telefono).trim() : '',
+      email: emailLower,
+      correo: emailLower,
+      password: hash,
+      rol: 'familiar',
+      solo_lectura: true,
+      cuidador_principal_email: emailPrincipal,
+      estado: 'activo',
+      foto: `https://ui-avatars.com/api/?name=${encodeURIComponent(nombre)}&background=2D6E73&color=fff`,
+      created_at: new Date().toISOString()
+    };
+
+    await db.collection('usuarios').insertOne({ ...nuevoFamiliar });
+    const { password: _, ...sinPass } = nuevoFamiliar;
+
+    return res.status(201).json({
+      mensaje: 'Familiar agregado con acceso de monitoreo (solo lectura en móvil).',
+      cuidador: sinPass
+    });
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al agregar familiar', error: error.message });
+  }
+});
+
+app.delete('/api/cuidadores-secundarios/:id', async (req, res) => {
+  try {
+    const emailPrincipal = resolverEmail(req);
+    const idLower = String(req.params.id).trim().toLowerCase();
+    const db = getDB();
+
+    await db.collection('usuarios').deleteOne({
+      cuidador_principal_email: emailPrincipal,
+      rol: 'familiar',
+      $or: [{ email: idLower }, { correo: idLower }, { _id: idLower }]
+    });
+
+    return res.json({ mensaje: 'Acceso de familiar revocado correctamente.' });
+  } catch (error) {
+    return res.status(500).json({ mensaje: 'Error al eliminar acceso', error: error.message });
+  }
+});
+
+// ==========================================
 // 3. RESPALDOS LÓGICOS JSON
 // ==========================================
 
@@ -797,7 +926,6 @@ app.post('/api/historial-medico', async (req, res) => {
 // 5. MEDICIONES DE SALUD + TELEMETRÍA INTELIGENTE DEL RELOJ
 // ==========================================
 
-// Endpoint para desvincular / eliminar el dispositivo desde la web
 app.delete('/api/dispositivo/estado', async (req, res) => {
   try {
     const email = resolverEmail(req);
@@ -814,7 +942,7 @@ app.delete('/api/dispositivo/estado', async (req, res) => {
     return res.status(500).json({ status: 'error', message: error.message });
   }
 });
-// Endpoint para estado real del reloj (expira automáticamente a los 60 segundos sin ping)
+
 app.get('/api/dispositivo/estado', async (req, res) => {
   try {
     const email = resolverEmail(req);
@@ -845,7 +973,6 @@ app.get('/api/dispositivo/estado', async (req, res) => {
   }
 });
 
-// Endpoint exclusivo para que pulsoappmovil reporte estado Bluetooth del Galaxy Watch 6
 app.post('/api/dispositivo/conexion', async (req, res) => {
   try {
     const email = resolverEmail(req, '');
@@ -922,7 +1049,6 @@ app.post('/api/mediciones', async (req, res) => {
     const esReloj = /watch|reloj|bluetooth|wear/i.test(origenStr);
     const valorNum = parseFloat(String(valor).replace(/[^\d.-]/g, ''));
 
-    // 1) Actualizar estado del reloj SOLO si el paquete viene realmente del reloj por Bluetooth
     if (email && esReloj) {
       const camposVivo = {
         user_email: email,
@@ -949,7 +1075,6 @@ app.post('/api/mediciones', async (req, res) => {
       );
     }
 
-    // 2) Batería: solo telemetría (no ensucia el historial clínico de mediciones)
     if (tipoLower.includes('batería') || tipoLower.includes('bateria')) {
       return res.status(200).json({
         status: 'success',
@@ -958,7 +1083,6 @@ app.post('/api/mediciones', async (req, res) => {
       });
     }
 
-    // 3) Pasos diarios: consolidar 1 solo registro acumulado por día
     if (tipoLower.includes('pasos')) {
       const filtroPasosHoy = {
         user_email: email || null,
@@ -1010,7 +1134,6 @@ app.post('/api/mediciones', async (req, res) => {
       });
     }
 
-    // 4) Filtro de relevancia clínica cuando proviene automático del reloj
     if (esReloj && Number.isFinite(valorNum)) {
       const esPulso = tipoLower.includes('cardíaca') || tipoLower.includes('cardiaca') || tipoLower.includes('pulso');
       const esOxigeno = tipoLower.includes('oxígeno') || tipoLower.includes('oxigeno') || tipoLower.includes('spo2');
@@ -1030,7 +1153,6 @@ app.post('/api/mediciones', async (req, res) => {
         const ultimoNum = parseFloat(ultima.valor);
         const delta = Number.isFinite(ultimoNum) ? Math.abs(valorNum - ultimoNum) : 999;
 
-        // Si es anómalo: anti-rebote de 2 minutos para no saturar durante una alerta
         if (esAnomalo && minTranscurridos < 2) {
           return res.status(200).json({
             status: 'success',
@@ -1039,7 +1161,6 @@ app.post('/api/mediciones', async (req, res) => {
           });
         }
 
-        // Si es normal: guardar solo cada 15 min o si hubo un cambio brusco (>= 8 bpm o >= 3% SpO2)
         const cambioSignificativo = (esPulso && delta >= 8) || (esOxigeno && delta >= 3);
         if (!esAnomalo && minTranscurridos < 15 && !cambioSignificativo) {
           return res.status(200).json({
@@ -1051,7 +1172,6 @@ app.post('/api/mediciones', async (req, res) => {
       }
     }
 
-    // 5) Guardar lectura significativa o manual
     const data = {
       user_email: email || null,
       tipo_medicion: tipoNorm,
@@ -1081,7 +1201,6 @@ app.post('/api/mediciones', async (req, res) => {
   }
 });
 
-// Borrado masivo del historial del usuario (para limpiar datos de prueba)
 app.delete('/api/mediciones', async (req, res) => {
   try {
     const email = resolverEmail(req);
@@ -1107,7 +1226,6 @@ app.delete('/api/mediciones', async (req, res) => {
   }
 });
 
-// Borrado individual de una medición específica
 app.delete('/api/mediciones/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -1410,7 +1528,6 @@ app.post('/api/notificaciones', async (req, res) => {
       tipoStr === 'alerta' ||
       /ca[ií]da|sos|emergencia/i.test(tituloStr);
 
-    // 1. Para recordatorios/batería con key fija, evitar duplicados
     if (recordatorio_key && !esEmergencia) {
       const existente = await db.collection('notificaciones').findOne({ recordatorio_key });
       if (existente) {
@@ -1419,10 +1536,6 @@ app.post('/api/notificaciones', async (req, res) => {
       }
     }
 
-    // 2. Anti-rebote:
-    // - Emergencias (Caída / SOS): bloquear solo ráfagas idénticas dentro de 15 segundos
-    // - Batería baja: máximo 1 al día
-    // - Otros: máximo 1 cada 15 minutos
     const ventanaMs = esEmergencia ? 15 * 1000 : 15 * 60 * 1000;
     const limiteFecha = new Date(Date.now() - ventanaMs).toISOString();
 
@@ -1508,6 +1621,7 @@ app.delete('/api/notificaciones/:id', async (req, res) => {
     return res.status(500).json({ mensaje: 'Error al eliminar notificación', error: error.message });
   }
 });
+
 // ==========================================
 // 8. CONTACTOS DE EMERGENCIA
 // ==========================================
@@ -2096,7 +2210,7 @@ app.post('/api/chat/enviar', async (req, res) => {
       return res.status(422).json({ mensaje: 'receptor_email y mensaje son obligatorios.' });
     }
 
-    const emailActual = resolverEmail(req);
+    const emailActual = String(req.headers['x-user-email'] || resolverEmail(req)).trim().toLowerCase();
     const receptorLower = String(receptor_email).trim().toLowerCase();
     const db = getDB();
 
