@@ -1223,7 +1223,7 @@ app.delete('/api/eventos/:id', async (req, res) => {
 });
 
 // ==========================================
-// 7. NOTIFICACIONES (SINCRONIZACIÓN EXACTA)
+// 7. NOTIFICACIONES (SINCRONIZACIÓN EXACTA + BLOQUEO DEFINITIVO AL ELIMINAR)
 // ==========================================
 
 async function sincronizarTodasLasNotificaciones(db) {
@@ -1404,8 +1404,15 @@ app.post('/api/notificaciones', async (req, res) => {
     const tituloStr = String(titulo).trim();
     const mensajeStr = mensaje ? String(mensaje).trim() : '';
     const tipoStr = tipo || 'recordatorio';
+    const huella = `${email || 'global'}|${tituloStr.toLowerCase()}|${hoyStr}`;
 
-    // 1. Si trae recordatorio_key (incluso si fue eliminada), devolver la existente sin duplicar
+    // 1. Si el usuario ya eliminó esta notificación hoy, bloquear cualquier reintento
+    const bloqueada = await db.collection('notificaciones_bloqueadas').findOne({ huella });
+    if (bloqueada) {
+      return res.status(200).json({ mensaje: 'Notificación bloqueada por eliminación previa', duplicada_omitida: true });
+    }
+
+    // 2. Si trae recordatorio_key (incluso si fue eliminada), devolver la existente sin duplicar
     if (recordatorio_key) {
       const existente = await db.collection('notificaciones').findOne({ recordatorio_key });
       if (existente) {
@@ -1414,25 +1421,21 @@ app.post('/api/notificaciones', async (req, res) => {
       }
     }
 
-    // 2. Bloquear re-envíos del mismo título/cuenta (activos o eliminados)
-    const hace30Min = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-    const filtroDuplicado = {
+    // 3. Bloquear re-envíos del mismo título y cuenta en el mismo día (activos o eliminados)
+    const duplicadaHoy = await db.collection('notificaciones').findOne({
       user_email: email || '',
       titulo: tituloStr,
-      ...(tipoStr === 'bateria_baja'
-        ? { fecha: { $regex: `^${hoyStr}` } } // Batería baja: máximo 1 vez al día
-        : { fecha: { $gte: hace30Min } })     // Alertas SOS/caída/ritmo: anti-rebote de 30 minutos
-    };
-
-    const duplicada = await db.collection('notificaciones').findOne(filtroDuplicado);
-    if (duplicada) {
-      const idDup = String(duplicada.id || duplicada._id || '');
-      return res.status(200).json({ ...duplicada, id: idDup, _id: idDup, duplicada_omitida: true });
+      fecha: { $regex: `^${hoyStr}` }
+    });
+    if (duplicadaHoy) {
+      const idDup = String(duplicadaHoy.id || duplicadaHoy._id || '');
+      return res.status(200).json({ ...duplicadaHoy, id: idDup, _id: idDup, duplicada_omitida: true });
     }
 
     const nueva = {
       id: crypto.randomBytes(8).toString('hex'),
-      recordatorio_key: recordatorio_key || `manual_${hoyStr}_${Date.now()}`,
+      recordatorio_key: recordatorio_key || `unica_${huella}`,
+      huella,
       modulo: modulo || 'general',
       user_email: email || '',
       titulo: tituloStr,
@@ -1478,12 +1481,29 @@ app.put('/api/notificaciones/:id/leer', async (req, res) => {
 app.delete('/api/notificaciones/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    const email = resolverEmail(req);
     const db = getDB();
+    const hoyStr = fechaHoyMexico();
 
     const doc = await db.collection('notificaciones').findOne(filtroIdMongo(id));
+    if (doc) {
+      const tituloDoc = String(doc.titulo || '').trim();
+      const emailDoc = doc.user_email || email || 'global';
+      const huella = doc.huella || `${emailDoc}|${tituloDoc.toLowerCase()}|${hoyStr}`;
+
+      await db.collection('notificaciones_bloqueadas').updateOne(
+        { huella },
+        { $set: { huella, titulo: tituloDoc, user_email: emailDoc, fecha: hoyStr, created_at: new Date().toISOString() } },
+        { upsert: true }
+      );
+    }
+
     const condiciones = [filtroIdMongo(id)];
     if (doc && doc.recordatorio_key) {
       condiciones.push({ recordatorio_key: doc.recordatorio_key });
+    }
+    if (doc && doc.titulo) {
+      condiciones.push({ user_email: doc.user_email || email || '', titulo: doc.titulo });
     }
 
     await db.collection('notificaciones').updateMany(
@@ -1491,12 +1511,11 @@ app.delete('/api/notificaciones/:id', async (req, res) => {
       { $set: { eliminada: true, leida: true, fecha_eliminacion: new Date().toISOString() } }
     );
 
-    return res.json({ mensaje: 'Notificación eliminada definitivamente.' });
+    return res.json({ mensaje: 'Notificación eliminada y bloqueada definitivamente.' });
   } catch (error) {
     return res.status(500).json({ mensaje: 'Error al eliminar notificación', error: error.message });
   }
 });
-
 // ==========================================
 // 8. CONTACTOS DE EMERGENCIA
 // ==========================================
