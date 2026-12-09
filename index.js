@@ -965,14 +965,15 @@ app.get('/api/dispositivo/estado', async (req, res) => {
       data: {
         ...estado,
         conectado: estaConectadoReal,
-        segundos_sin_respuesta: Math.round(segundosSinRespuesta)
+        segundos_sin_respuesta: Math.round(segundosSinRespuesta),
+        // Si el reloj lleva >60s sin responder, no reportar el porcentaje viejo como vivo
+        bateria: estaConectadoReal ? estado.bateria : null
       }
     });
   } catch (error) {
     return res.status(500).json({ status: 'error', message: error.message });
   }
 });
-
 app.post('/api/dispositivo/conexion', async (req, res) => {
   try {
     const email = resolverEmail(req, '');
