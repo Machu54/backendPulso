@@ -173,9 +173,9 @@ function validarDatosPaciente(body) {
 }
 
 // ==========================================
-// 1. AUTENTICACIÓN
+// 1. AUTENTICACIÓN Y PERMISO DE ACCESO WEB
 // ==========================================
-// Actualizar permiso de acceso web para un cuidador secundario
+
 app.patch('/api/cuidadores-secundarios/:email/acceso-web', async (req, res) => {
   try {
     const emailFamiliar = decodeURIComponent(req.params.email || '').trim().toLowerCase();
@@ -192,10 +192,6 @@ app.patch('/api/cuidadores-secundarios/:email/acceso-web', async (req, res) => {
       $set: { acceso_web: accesoWeb, permiso_web: accesoWeb }
     });
 
-    await db.collection('cuidadores_secundarios').updateOne(filtro, {
-      $set: { acceso_web: accesoWeb }
-    });
-
     return res.status(200).json({
       status: 'success',
       acceso_web: accesoWeb,
@@ -206,39 +202,74 @@ app.patch('/api/cuidadores-secundarios/:email/acceso-web', async (req, res) => {
   }
 });
 
-
-
 app.post('/api/iniciar-sesion', async (req, res) => {
   try {
     const email = String(req.body.email || req.body.correo || '').trim().toLowerCase();
     const password = String(req.body.password || '');
     const plataforma = String(req.body.plataforma || '').trim().toLowerCase();
 
+    if (!email || !password) {
+      return res.status(422).json({
+        status: 'error',
+        mensaje: 'Ingresa correo y contraseña válidos.'
+      });
+    }
+
     const db = getDB();
     const usuario = await db.collection('usuarios').findOne({
       $or: [{ email }, { correo: email }]
     });
 
-    if (!usuario || usuario.password !== password) { // (o bcrypt.compare si usas hash)
+    const passwordValida = usuario ? await verificarPassword(password, usuario.password) : false;
+
+    if (!usuario || !passwordValida) {
       return res.status(401).json({
         status: 'error',
         mensaje: 'Correo o contraseña incorrectos. Verifica tus datos e intenta de nuevo.'
       });
     }
 
-    const rol = String(usuario.rol || usuario.role || 'cuidador').trim().toLowerCase();
-    const esFamiliar = rol === 'familiar' || rol === 'red_cuidadores' || usuario.soloLectura === true;
+    const rolSeguro = usuario.rol && usuario.rol !== 'administrador'
+      ? String(usuario.rol).trim().toLowerCase()
+      : 'cuidador';
+    const esFamiliar = rolSeguro === 'familiar' || usuario.solo_lectura === true || usuario.soloLectura === true;
     const tienePermisoWeb = Boolean(usuario.acceso_web || usuario.permiso_web);
 
-    // Si es cuenta de la red de cuidadores / familiar e intenta entrar a la web sin permiso
+    // Bloquea inicio de sesión en web para familiares sin permiso autorizado
     if (plataforma === 'web' && esFamiliar && !tienePermisoWeb) {
       return res.status(403).json({
         status: 'error',
-        mensaje: 'Tu cuenta pertenece a la Red de Cuidadores y no tiene permiso para acceder al panel web. Solicita acceso al administrador o inicia sesión desde la app móvil.'
+        mensaje: 'Tu cuenta pertenece a la Red de Cuidadores y no tiene permiso para acceder al panel web. Solicita autorización al cuidador principal o inicia sesión desde la app móvil.'
       });
     }
 
-    // ... generación normal de token y respuesta 200 ...
+    const token = crypto.randomBytes(24).toString('hex');
+    const id = String(usuario.id || usuario._id || email);
+    const { password: _, contrasena: __, ...usuarioSinPass } = usuario;
+
+    const usuarioRespuesta = {
+      ...usuarioSinPass,
+      id,
+      _id: id,
+      email,
+      correo: email,
+      rol: rolSeguro,
+      solo_lectura: esFamiliar,
+      soloLectura: esFamiliar,
+      acceso_web: tienePermisoWeb,
+      cuidador_principal_email: esFamiliar ? (usuario.cuidador_principal_email || email) : email,
+      nombre: usuario.nombre || usuario.name || 'Usuario Pulso',
+      name: usuario.nombre || usuario.name || 'Usuario Pulso'
+    };
+
+    return res.status(200).json({
+      status: 'success',
+      mensaje: 'Inicio de sesión exitoso',
+      token_acceso: token,
+      token,
+      usuario: usuarioRespuesta,
+      user: usuarioRespuesta
+    });
   } catch (error) {
     return res.status(500).json({ status: 'error', mensaje: error.message });
   }
@@ -268,6 +299,7 @@ app.get('/api/usuario', async (req, res) => {
       _id: id,
       rol: rolSeguro,
       solo_lectura: esFamiliar,
+      acceso_web: Boolean(usuario.acceso_web || usuario.permiso_web),
       cuidador_principal_email: esFamiliar ? usuario.cuidador_principal_email : email,
       nombre: usuario.nombre || usuario.name || 'Usuario Pulso',
       name: usuario.nombre || usuario.name || 'Usuario Pulso'
@@ -673,7 +705,7 @@ app.get('/api/perfil/resumen', async (req, res) => {
 });
 
 // ==========================================
-// 2.7 RED DE APOYO / CUIDADORES SECUNDARIOS (SOLO LECTURA MÓVIL)
+// 2.7 RED DE APOYO / CUIDADORES SECUNDARIOS (SOLO LECTURA MÓVIL + PERMISO WEB)
 // ==========================================
 
 app.get('/api/cuidadores-secundarios', async (req, res) => {
@@ -700,7 +732,7 @@ app.get('/api/cuidadores-secundarios', async (req, res) => {
 app.post('/api/cuidadores-secundarios', async (req, res) => {
   try {
     const emailPrincipal = resolverEmail(req);
-    const { nombre, parentesco, telefono, email, password } = req.body || {};
+    const { nombre, parentesco, telefono, email, password, acceso_web } = req.body || {};
 
     if (!emailPrincipal) {
       return res.status(401).json({ mensaje: 'Sesión del cuidador principal no identificada.' });
@@ -726,6 +758,8 @@ app.post('/api/cuidadores-secundarios', async (req, res) => {
     }
 
     const hash = await cifrarPasswordLaravel(password);
+    const permisoWeb = Boolean(acceso_web);
+
     const nuevoFamiliar = {
       id: emailLower,
       _id: emailLower,
@@ -738,6 +772,8 @@ app.post('/api/cuidadores-secundarios', async (req, res) => {
       password: hash,
       rol: 'familiar',
       solo_lectura: true,
+      acceso_web: permisoWeb,
+      permiso_web: permisoWeb,
       cuidador_principal_email: emailPrincipal,
       estado: 'activo',
       foto: `https://ui-avatars.com/api/?name=${encodeURIComponent(nombre)}&background=2D6E73&color=fff`,
@@ -748,7 +784,9 @@ app.post('/api/cuidadores-secundarios', async (req, res) => {
     const { password: _, ...sinPass } = nuevoFamiliar;
 
     return res.status(201).json({
-      mensaje: 'Familiar agregado con acceso de monitoreo (solo lectura en móvil).',
+      mensaje: permisoWeb
+        ? 'Familiar agregado con acceso móvil y web.'
+        : 'Familiar agregado con acceso de monitoreo (solo lectura en móvil).',
       cuidador: sinPass
     });
   } catch (error) {
@@ -971,7 +1009,6 @@ app.get('/api/dispositivo/estado', async (req, res) => {
         ...estado,
         conectado: estaConectadoReal,
         segundos_sin_respuesta: Math.round(segundosSinRespuesta),
-        // Si el reloj lleva >60s sin responder, no reportar el porcentaje viejo como vivo
         bateria: estaConectadoReal ? estado.bateria : null
       }
     });
@@ -979,6 +1016,7 @@ app.get('/api/dispositivo/estado', async (req, res) => {
     return res.status(500).json({ status: 'error', message: error.message });
   }
 });
+
 app.post('/api/dispositivo/conexion', async (req, res) => {
   try {
     const email = resolverEmail(req, '');
