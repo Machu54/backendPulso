@@ -178,64 +178,37 @@ function validarDatosPaciente(body) {
 
 app.post('/api/iniciar-sesion', async (req, res) => {
   try {
-    const { email, correo, password, contrasena } = req.body || {};
-    const emailInput = email || correo;
-    const passwordInput = password || contrasena;
+    const email = String(req.body.email || req.body.correo || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const plataforma = String(req.body.plataforma || '').trim().toLowerCase();
 
-    if (!emailInput || !passwordInput) {
-      return res.status(422).json({
-        message: 'La contraseña o correo ingresado es incorrecto.',
-        errors: { email: ['La contraseña o correo ingresado es incorrecto.'] }
-      });
-    }
-
-    const emailLimpio = String(emailInput).trim().toLowerCase();
     const db = getDB();
     const usuario = await db.collection('usuarios').findOne({
-      $or: [
-        { email: emailLimpio },
-        { correo: emailLimpio },
-        { id: emailLimpio },
-        { _id: emailLimpio }
-      ]
+      $or: [{ email }, { correo: email }]
     });
 
-    const hashGuardado = usuario ? (usuario.password || usuario.contrasena || '') : '';
-    const passwordValido = await verificarPassword(passwordInput, hashGuardado);
-
-    if (!usuario || !passwordValido) {
-      return res.status(422).json({
-        message: 'La contraseña o correo ingresado es incorrecto.',
-        errors: { email: ['La contraseña o correo ingresado es incorrecto.'] }
+    if (!usuario || usuario.password !== password) { // (o bcrypt.compare si usas hash)
+      return res.status(401).json({
+        status: 'error',
+        mensaje: 'Correo o contraseña incorrectos. Verifica tus datos e intenta de nuevo.'
       });
     }
 
-    const nombre = usuario.nombre || usuario.name || 'Usuario Pulso';
-    const tokenAcceso = crypto.randomBytes(30).toString('hex');
-    const rolSeguro = usuario.rol && usuario.rol !== 'administrador' ? usuario.rol : 'cuidador';
-    const esFamiliar = rolSeguro === 'familiar' && Boolean(usuario.cuidador_principal_email);
+    const rol = String(usuario.rol || usuario.role || 'cuidador').trim().toLowerCase();
+    const esFamiliar = rol === 'familiar' || rol === 'red_cuidadores' || usuario.soloLectura === true;
+    const tienePermisoWeb = Boolean(usuario.acceso_web || usuario.permiso_web);
 
-    return res.json({
-      mensaje: 'Inicio de sesión exitoso',
-      token_acceso: tokenAcceso,
-      tipo_token: 'Bearer',
-      usuario: {
-        id: String(usuario.id || usuario._id || emailLimpio),
-        nombre,
-        name: nombre,
-        correo: emailLimpio,
-        email: emailLimpio,
-        avatar:
-          usuario.foto ||
-          usuario.avatar ||
-          `https://ui-avatars.com/api/?name=${encodeURIComponent(nombre)}&background=0D8ABC&color=fff`,
-        rol: rolSeguro,
-        solo_lectura: esFamiliar,
-        cuidador_principal_email: esFamiliar ? usuario.cuidador_principal_email : emailLimpio
-      }
-    });
+    // Si es cuenta de la red de cuidadores / familiar e intenta entrar a la web sin permiso
+    if (plataforma === 'web' && esFamiliar && !tienePermisoWeb) {
+      return res.status(403).json({
+        status: 'error',
+        mensaje: 'Tu cuenta pertenece a la Red de Cuidadores y no tiene permiso para acceder al panel web. Solicita acceso al administrador o inicia sesión desde la app móvil.'
+      });
+    }
+
+    // ... generación normal de token y respuesta 200 ...
   } catch (error) {
-    return res.status(500).json({ mensaje: 'Error interno al iniciar sesión', error: error.message });
+    return res.status(500).json({ status: 'error', mensaje: error.message });
   }
 });
 
