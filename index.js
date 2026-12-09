@@ -175,6 +175,38 @@ function validarDatosPaciente(body) {
 // ==========================================
 // 1. AUTENTICACIÓN
 // ==========================================
+// Actualizar permiso de acceso web para un cuidador secundario
+app.patch('/api/cuidadores-secundarios/:email/acceso-web', async (req, res) => {
+  try {
+    const emailFamiliar = decodeURIComponent(req.params.email || '').trim().toLowerCase();
+    const accesoWeb = Boolean(req.body.acceso_web);
+
+    if (!emailFamiliar) {
+      return res.status(400).json({ status: 'error', mensaje: 'Correo inválido.' });
+    }
+
+    const db = getDB();
+    const filtro = { $or: [{ email: emailFamiliar }, { correo: emailFamiliar }] };
+
+    await db.collection('usuarios').updateOne(filtro, {
+      $set: { acceso_web: accesoWeb, permiso_web: accesoWeb }
+    });
+
+    await db.collection('cuidadores_secundarios').updateOne(filtro, {
+      $set: { acceso_web: accesoWeb }
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      acceso_web: accesoWeb,
+      mensaje: accesoWeb ? 'Acceso web activado.' : 'Acceso web desactivado.'
+    });
+  } catch (error) {
+    return res.status(500).json({ status: 'error', mensaje: error.message });
+  }
+});
+
+
 
 app.post('/api/iniciar-sesion', async (req, res) => {
   try {
